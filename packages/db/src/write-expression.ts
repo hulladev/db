@@ -38,7 +38,7 @@ export interface CompiledConflict {
 export function rowExpectation(input: unknown): (result: unknown) => void {
   if (typeof input !== "function" && (!Number.isSafeInteger(input) || (input as number) < 0)) throw new TypeError("Expected a nonnegative safe row count or synchronous predicate");
   return result => {
-    const count = result === null ? 0 : Array.isArray(result) ? result.length : 1;
+    const count = result === null ? 0 : Array.isArray(result) ? result.length : typeof result === "number" ? result : 1;
     const accepted = typeof input === "function" ? input(count) : count === input;
     if (typeof accepted !== "boolean") {
       // Observe a rejected promise from an accidentally async callback without accepting it.

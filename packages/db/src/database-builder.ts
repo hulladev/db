@@ -69,7 +69,7 @@ export function insertion<R, Bulk extends boolean>(
 
 export function selection<R>(
   parse: ParseFilter,
-  execute: (filters: Filter[], limit: number | null, unique: boolean, order: Order[]) => Promise<R[] | R | null>,
+  execute: (filters: Filter[], limit: number | null, unique: boolean, order: Order[], offset?: number) => Promise<R[] | R | null>,
   parseOrder: (field: unknown) => string,
   paginate: (filters: Filter[], order: Order[], options: Required<PageOptions>) => Promise<Page<R>>,
   prepareAggregate: (groups: readonly unknown[], select: unknown) => AggregatePlan,
@@ -119,10 +119,11 @@ export function selection<R>(
       if (direction !== "asc" && direction !== "desc") throw new TypeError("Invalid order direction");
       return new Selection(this.filters, [...this.order, { field: parseOrder(field), direction }]);
     }
-    limit(count: number): DatabaseOperation<R[]> {
+    limit(count: number, { offset = 0 }: { readonly offset?: number } = {}): DatabaseOperation<R[]> {
       this.assertUnstarted();
       if (!Number.isSafeInteger(count) || count < 1) throw new TypeError("Query limit must be a positive safe integer");
-      return operation(async () => await execute(this.filters, count, false, this.order) as R[]);
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new TypeError("Query offset must be a nonnegative safe integer");
+      return operation(async () => await execute(this.filters, count, false, this.order, offset) as R[]);
     }
     paginate(options: PageOptions): DatabaseOperation<Page<R>> {
       this.assertUnstarted();
@@ -158,7 +159,7 @@ export function selection<R>(
   return new Selection();
 }
 
-export function write<R>(parse: ParseFilter, parseProjection: ParseProjection, parseExpectation: ParseExpectation, execute: (filters: Filter[], projection?: readonly string[], check?: CheckRows) => Promise<R[]>): PendingWrite<R> {
+export function write<R>(parse: ParseFilter, parseProjection: ParseProjection, parseExpectation: ParseExpectation, execute: (filters: Filter[], projection?: readonly string[], check?: CheckRows) => Promise<R[]>, count: (filters: Filter[], check?: CheckRows) => Promise<number>): PendingWrite<R> {
   class Write extends Operation<R[]> implements WriteQuery<R> {
     private readonly filters: Filter[];
     private readonly scoped: boolean;
@@ -177,6 +178,14 @@ export function write<R>(parse: ParseFilter, parseProjection: ParseProjection, p
     where(...args: unknown[]): WriteQuery<R> {
       this.assertUnstarted();
       return new Write([...this.filters, ...parse(args)], true, this.projection, this.check);
+    }
+    affectedRows(): DatabaseOperation<number> {
+      this.assertUnstarted();
+      if (this.projection) throw new TypeError("Affected row counts cannot include a returning projection");
+      return operation(() => {
+        if (!this.scoped) throw new TypeError("Update and delete require where(); use where(true) to select every row");
+        return count(this.filters, this.check);
+      });
     }
     expectRows(input: RowExpectation): WriteQuery<R> {
       this.assertUnstarted();

@@ -158,7 +158,7 @@ export const visit = mutation({
 export const caughtCount = mutation(async ctx => {
   if (typeof ctx.identity !== 'string') throw new Error('Sign in required');
   await ctx.db.insert('counters', { owner: ctx.identity, key: 'before failed count', visits: 1n });
-  try { await ctx.db.delete('counters').where({ owner: ctx.identity, key: 'missing' }).expectRows(1); } catch {}
+  try { await ctx.db.delete('counters').where({ owner: ctx.identity, key: 'missing' }).expectRows(1).affectedRows(); } catch {}
   return 'caught';
 });
 export const skipVisit = mutation(ctx => {
@@ -204,6 +204,16 @@ export const limitReads = mutation({
     await ctx.db.insert('tasks', { title: 'limit: read rollback', owner: 'bob' });
     try { await ctx.db.select('tasks'); } catch {}
     return 'caught';
+  },
+});
+export const withinReadBudget = mutation({
+  limits: { readRows: 1 },
+  handler: async ctx => {
+    const affected = await ctx.db.update('tasks', { owner: 'budget-updated' })
+      .where({ owner: 'budget-test' }).expectRows(2).affectedRows();
+    const [page] = await ctx.db.select('tasks', ['title']).where({ owner: 'budget-updated' })
+      .orderBy('title').limit(1, { offset: 1 });
+    return { affected, title: page?.title ?? null };
   },
 });
 export const limitOperations = mutation({
@@ -340,6 +350,9 @@ export function helper() { return 'not an endpoint'; }`);
   await assert.rejects(Promise.resolve(calls.limitInput('x'.repeat(4096))), { code: 'execution_limit' });
   await assert.rejects(Promise.resolve(calls.limitOutput()), { code: 'execution_limit' });
   await assert.rejects(Promise.resolve(calls.limitReads()), { code: 'execution_limit' });
+  await db!.insert('tasks', ['budget-a', 'budget-b'].map(title => ({ title, owner: 'budget-test' })));
+  assert.deepEqual({ ...await calls.withinReadBudget() }, { affected: 2, title: 'budget-b' });
+  assert.equal(await db!.delete('tasks').where({ owner: 'budget-updated' }).affectedRows(), 2);
   await assert.rejects(Promise.resolve(calls.limitOperations()), { code: 'execution_limit' });
   await assert.rejects(Promise.resolve(calls.limitExecution()), { code: 'execution_limit' });
   assert.equal(await calls.raisedLimits('x'.repeat(3000)), 'x'.repeat(6000));

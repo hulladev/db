@@ -112,6 +112,9 @@ const deleted = await db.delete('tasks').where({ id: task.id })
 Returned values are plain rows with IDs. A single insert returns one row; bulk
 inserts, selections, updates and deletes return arrays. `.unique()` returns a row
 or `null`, and throws if more than one matches. `.limit(1)` still returns an array.
+Pass an optional nonnegative safe integer offset to skip rows in the database
+after applying the filter and order, for example
+`.orderBy('title').limit(20, { offset: 40 })`.
 There is no implicit row limit on an unbounded select; use a limit when appropriate.
 Use [stable pagination](live-pagination.md) to fetch a bounded page with an opaque
 continuation cursor, or observe an accumulating list in browser code.
@@ -227,6 +230,17 @@ its values stay equal. Skipped inserts count zero; bulk operations check the tot
 affected count. `returning` changes fields, not that count. An expectation never
 limits or truncates a write. Attach one expectation per operation, before execution.
 Keep predicates free of side effects: retried mutations can evaluate them again.
+
+For predicate updates and deletes that only need the count, call
+`.affectedRows()` after `.where(...)`. This returns a number and can run with
+`.expectRows(...)`. PostgreSQL and SQLite execute the write without transferring
+the affected rows.
+
+```ts
+const archived = await db.update('tasks', { archived: true })
+  .where({ completed: true })
+  .affectedRows()
+```
 
 ## Return only the fields you need
 

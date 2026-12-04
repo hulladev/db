@@ -270,11 +270,12 @@ operation handles, which start on invocation.
 | `.where(field, operator, value)` | Explicit operator; string paths or generated references |
 | `.where({ ... })` | Equality predicates |
 | `.where(({ and, or, eq, ... }) => ...)` | Explicit expression tree for compound predicates; repeated where calls AND whole predicates |
-| `.limit(n)` | Always an array, even for one; terminal and exclusive with paginate |
+| `.limit(n, { offset })` | Always an array, even for one. The optional offset skips ordered rows in storage. Terminal and exclusive with paginate. |
 | `.unique()` | Row or null; error for multiple rows |
 | `.aggregate(a => ({ ... }))` | Named count/sum/min/max/avg results; SQL empty/null semantics; groupBy/having supported |
 | `insert(table, data)` | Single row or bulk rows, with IDs; `.returning` narrows by array/object projection |
 | `update(table, patchOrExpressionCallback)` / `delete(table)` | Explicit where required, including explicit true for all rows; return affected rows, narrowed with array/object `.returning` |
+| `.affectedRows()` | Terminal predicate update or delete that returns a count. |
 | `.expectRows(n)` / `.expectRows(count => ...)` | Synchronous cardinality guard inside the transaction; mismatch prevents commit |
 | `.onConflict(({ on }) => on(...fields).update(...))` | One actual primary/unique key; atomic update or `.skip()`; no separate upsert |
 

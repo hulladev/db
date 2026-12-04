@@ -48,6 +48,7 @@ test("D1 mutations commit atomically, deduplicate retries and refresh live queri
     assert.deepEqual(await reader.read(), ["21", "31"]);
   } finally { await reader.cancel(); }
   assert.deepEqual(await (await call("/list")).json(), { revision: "2", prices: ["21", "31"] });
+  assert.deepEqual(await (await call("/page")).json(), [{ price: "31" }]);
   const reconnected = events(await call("/watch"));
   try {
     assert.deepEqual(await reconnected.read(), ["21", "31"]);
