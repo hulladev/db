@@ -26,7 +26,7 @@ export type BoundFunctions<T> = T extends FunctionSignature ? FunctionBindings<T
   : T extends (...args: never[]) => unknown ? T
   : T extends object ? { readonly [K in keyof T]: BoundFunctions<T[K]> } : never;
 declare const instanceType: unique symbol;
-export type Database<S extends SchemaDefinition = SchemaDefinition, F extends FunctionSource | undefined = undefined> = ConnectedDefinition<S> & {
+export type Database<S extends SchemaDefinition = SchemaDefinition, F extends FunctionSource | undefined = undefined> = Omit<ConnectedDefinition<S>, "readTransaction" | "watchExternalChanges"> & {
   readonly [instanceType]: true;
   readonly schema: S;
   readonly state: DatabaseState;
@@ -89,6 +89,15 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     state = Object.freeze(next);
     for (const listener of [...listeners]) { try { listener(state); } catch { /* Observers do not control lifetime. */ } }
   };
+  let stopExternal: (() => void) | undefined;
+  const syncExternalWatch = () => {
+    if (!closed && invalidations.size) {
+      stopExternal ??= local?.watchExternalChanges?.(changed);
+    } else {
+      stopExternal?.();
+      stopExternal = undefined;
+    }
+  };
   const changed = () => { for (const listener of [...invalidations]) listener(); };
   const runtime: FunctionRuntime = {
     get identityEpoch() { return localEpoch; },
@@ -105,6 +114,9 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
       if (managed.size >= 64) throw new DatabaseError({ code: 'capacity', message: 'The local function queue is full' });
       const execute = () => {
         assertOpen();
+        if (definition.kind === "query" && local!.readTransaction) {
+          return local!.readTransaction(tx => executeDefinition(definition, { db: tx, identity: null }, operation.input));
+        }
         return local!.transaction(async tx => {
           const db = definition.kind === "query" ? Object.freeze({ select: tx.select.bind(tx) }) : tx;
           return executeDefinition(definition, { db, identity: null }, operation.input);
@@ -137,9 +149,10 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
         running = false;
       };
       const invalidate = () => { void update(); };
-      const stop = () => { active = false; invalidations.delete(invalidate); options.signal?.removeEventListener("abort", stop); lifetime.signal.removeEventListener("abort", terminate); };
+      const stop = () => { active = false; invalidations.delete(invalidate); syncExternalWatch(); options.signal?.removeEventListener("abort", stop); lifetime.signal.removeEventListener("abort", terminate); };
       const terminate = () => { if (active) observer({ status: "error", error: lifetime.signal.reason }); stop(); };
       invalidations.add(invalidate);
+      syncExternalWatch();
       options.signal?.addEventListener("abort", stop, { once: true });
       lifetime.signal.addEventListener("abort", terminate, { once: true });
       if (options.signal?.aborted) stop(); else invalidate();
@@ -203,6 +216,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
         } catch (error) { await failStorageStartup(error, () => storage.close()); }
       }
       local = storage;
+      syncExternalWatch();
       if (closed) return;
       publish({ status: "ready" });
       for (const scope of scopes.values()) scope.refresh();
@@ -218,6 +232,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     if (publicTransactions) return Promise.reject(new DatabaseError({ code: 'transaction_scope', message: 'Close the database after its explicit transaction completes' }));
     if (!closing) {
       closed = true;
+      syncExternalWatch();
       // Install before notifying observers: close() can be called reentrantly.
       closing = opening.then(async () => { await Promise.allSettled([...managed]); await local?.close(); }, () => undefined);
       lifetime.abort(new DatabaseError({ code: 'disposed', message: 'The database instance is closed' }));

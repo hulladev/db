@@ -1,9 +1,22 @@
 /** Values crossing a SQLite driver boundary. Int64 columns are read as text. */
 export type SQLiteValue = string | number | null;
 export type SQLiteRecord = Record<string, SQLiteValue>;
-/** A dedicated connection, owned by the database until close(). Do not share it with other SQL users. */
-export interface SQLiteDriver {
+export interface SQLiteStatement {
+  readonly sql: string;
+  readonly parameters?: readonly SQLiteValue[];
+}
+
+export interface SQLiteExecutor {
   execute(sql: string, parameters?: readonly SQLiteValue[]): PromiseLike<readonly SQLiteRecord[]> | readonly SQLiteRecord[];
+}
+
+/** All statements commit together, in order, or none commit. */
+export interface SQLiteBatchExecutor extends SQLiteExecutor {
+  batch(statements: readonly SQLiteStatement[]): Promise<readonly (readonly SQLiteRecord[])[]>;
+}
+
+/** Dedicated connection owned by an embedded database instance. */
+export interface SQLiteDriver extends SQLiteExecutor {
   close(): void | PromiseLike<void>;
 }
 

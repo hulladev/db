@@ -265,3 +265,56 @@ test('operations authored during startup capture values and consumed writes cann
     expect(rows).toContainEqual(created);
   } finally { await db.close(); }
 });
+
+test('SQLite readers keep a committed WAL snapshot while another connection holds the write lock', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hulla-wal-reads-'));
+  const filename = join(directory, 'tasks.sqlite');
+  const writer = new NativeSQLite(filename);
+  writer.exec('PRAGMA journal_mode = WAL');
+  const reader = sqlite.initialize({ filename, schema, functions: declarations });
+  try {
+    await reader.ready();
+    await reader.functions.create({ title: 'Committed' });
+    writer.exec('BEGIN IMMEDIATE');
+    expect((await reader.functions.list()).map(row => row.title)).toEqual(['Committed']);
+    expect((await reader.select('tasks')).map(row => row.title)).toEqual(['Committed']);
+  } finally {
+    writer.close();
+    await reader.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a live SQLite query observes another instance’s commit and excludes its rolled-back mutation', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hulla-live-sqlite-'));
+  const filename = join(directory, 'tasks.sqlite');
+  const reader = sqlite.initialize({ filename, schema, functions: declarations });
+  let writer: typeof reader | undefined;
+  let stop: (() => void) | undefined;
+  try {
+    await reader.ready();
+    writer = sqlite({ filename, schema, functions: declarations });
+    await writer.ready();
+    const observer = createQueryObserver(reader.functions.list);
+    const snapshots: string[][] = [];
+    const initial = Promise.withResolvers<void>();
+    const committed = Promise.withResolvers<void>();
+    stop = observer.subscribe(() => {
+      const state = observer.getSnapshot();
+      if (state.status !== 'success') return;
+      snapshots.push(state.data.map(row => row.title));
+      if (state.data.length) committed.resolve();
+      else initial.resolve();
+    });
+    await initial.promise;
+    await expect(Promise.resolve(writer.functions.invalidOutput())).rejects.toThrow();
+    await writer.functions.create({ title: 'From another connection' });
+    await committed.promise;
+    expect(snapshots.at(-1)).toEqual(['From another connection']);
+  } finally {
+    stop?.();
+    await writer?.close();
+    await reader.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

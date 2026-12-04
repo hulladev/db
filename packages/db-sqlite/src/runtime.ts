@@ -1,9 +1,9 @@
 import { failStorageStartup, registerClientStorage, registerStorageExecution, registerStorageChanges, transactionDatabase, type WriteDatabase, type StorageExecution, type StorageChange } from "@hulla/db/internal/engine";
-import type { SchemaDefinition } from "@hulla/db";
+import type { ReadDatabase, SchemaDefinition } from "@hulla/db";
 import type { SQLiteDriver } from "./driver.ts";
 import { SQLiteEngine, sqliteFailure } from "./engine.ts";
 import { sqliteClientStorage } from "./client-storage.ts";
-type Atomic = <T>(handler: () => T | PromiseLike<T>) => Promise<T>;
+type Access = "read" | "write";
 
 export interface SQLiteOptions {
   /** Platform CSPRNG when Web Crypto is unavailable. */
@@ -14,6 +14,8 @@ export interface SQLiteOptions {
 export interface SQLiteDatabase<S extends SchemaDefinition> extends WriteDatabase<S> {
   /** Runs once. Use only the supplied tx until the callback completes. */
   transaction<T>(handler: (tx: WriteDatabase<S>) => T | PromiseLike<T>): Promise<T>;
+  readTransaction<T>(handler: (tx: ReadDatabase<S>) => T | PromiseLike<T>): Promise<T>;
+  watchExternalChanges(invalidate: () => void): () => void;
   close(): Promise<void>;
 }
 
@@ -29,7 +31,7 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
   catch (error) { return failOpen(error); }
   let closed = false, userTransaction = false, queued = 0;
   let tail: Promise<unknown> = Promise.resolve();
-  function enqueue<T>(handler: () => T | PromiseLike<T>, internal = false): Promise<T> {
+  function enqueue<T>(handler: () => T | PromiseLike<T>, access: Access, internal = false): Promise<T> {
     if (closed) return Promise.reject(sqliteFailure("database_closed", "Database is closed"));
     if (userTransaction && !internal) return Promise.reject(sqliteFailure("transaction_scope", "Use the supplied tx while a SQLite transaction is active"));
     if (queued >= 64) return Promise.reject(sqliteFailure("capacity", "SQLite connection queue is full"));
@@ -37,7 +39,7 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
     const result = tail.then(async () => {
       let began = false;
       try {
-        await engine.execute("BEGIN IMMEDIATE"); began = true;
+        await engine.execute(access === "write" ? "BEGIN IMMEDIATE" : "BEGIN"); began = true;
         const value = await handler();
         await engine.execute("COMMIT"); began = false;
         return value;
@@ -52,11 +54,10 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
     tail = result.catch(() => {});
     return result;
   }
-  const atomic: Atomic = handler => enqueue(handler);
   const listeners = new Set<(change: StorageChange) => void>();
   const notify = (change: StorageChange) => { for (const listener of [...listeners]) listener(change); };
   let storage: ReturnType<typeof sqliteClientStorage>;
-  try { storage = sqliteClientStorage(engine, schema, handler => enqueue(handler, true), notify); }
+  try { storage = sqliteClientStorage(engine, schema, handler => enqueue(handler, "write", true), notify); }
   catch (error) { return failOpen(error); }
   try { if (initialize) await engine.initialize(); else await engine.verify(); }
   catch (error) { return failOpen(error); }
@@ -69,8 +70,8 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
     return false;
   }
 
-  function transaction<T>(handler: (tx: WriteDatabase<S>) => T | PromiseLike<T>): Promise<T> {
-    return atomic(async () => {
+  function transaction<T>(handler: (tx: WriteDatabase<S>) => T | PromiseLike<T>, access: Access): Promise<T> {
+    return enqueue(async () => {
       userTransaction = true;
       let replicaEpoch: number | undefined;
       let live = true, pending = 0, failed = false;
@@ -96,7 +97,7 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
         return result;
       };
       try {
-        const tx = transactionDatabase(schema, true, request) as WriteDatabase<S>;
+        const tx = transactionDatabase(schema, access === "write", request) as WriteDatabase<S>;
         const result = await Promise.race([
           Promise.resolve().then(() => handler(tx)),
           new Promise<never>((_, reject) => {
@@ -115,20 +116,45 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
         await statements.catch(() => {});
         userTransaction = false;
       }
-    });
+    }, access);
   }
-  const execute: StorageExecution = (operation, validate) => atomic(async () => {
+  const execute: StorageExecution = (operation, validate) => enqueue(async () => {
     const replica = guard(operation), epoch = storage.epoch;
     const result = await engine.operation(operation);
     if (replica && epoch !== storage.epoch) throw sqliteFailure("context_changed", "Replica scope changed");
     validate?.(result);
     return result;
-  });
+  }, ["select", "aggregate", "paginate"].includes(String(operation.method)) ? "read" : "write");
   const root = transactionDatabase(schema, true, execute) as WriteDatabase<S>;
   let closing: Promise<void> | undefined;
   const database = Object.freeze({
     ...root,
-    transaction,
+    transaction: <T>(handler: (tx: WriteDatabase<S>) => T | PromiseLike<T>) => transaction(handler, "write"),
+    readTransaction: <T>(handler: (tx: ReadDatabase<S>) => T | PromiseLike<T>) => transaction(handler, "read"),
+    watchExternalChanges(invalidate: () => void) {
+      let active = true;
+      let previous: number | undefined;
+      let missedCheck = false;
+      let timer: ReturnType<typeof setTimeout>;
+      const poll = async () => {
+        try {
+          const rows = await enqueue(() => engine.execute("PRAGMA data_version"), "read", true);
+          const version = rows[0]?.data_version;
+          if (active && typeof version === "number") {
+            if (missedCheck || (previous !== undefined && previous !== version)) invalidate();
+            missedCheck = false;
+            previous = version;
+          }
+        } catch {
+          // A busy or full connection can be checked again after the interval.
+          missedCheck = true;
+        } finally {
+          if (active && !closed) timer = setTimeout(poll, 500);
+        }
+      };
+      void poll();
+      return () => { active = false; clearTimeout(timer); };
+    },
     close() {
       if (userTransaction) return Promise.reject(sqliteFailure("transaction_scope", "Close SQLite after the transaction completes"));
       if (!closing) { closed = true; closing = tail.then(() => driver.close()); }

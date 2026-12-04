@@ -25,7 +25,7 @@ function assertScopeSignal(signal: AbortSignal | undefined): void {
 }
 
 /** Check ordinary shared values in development. Date methods are intentionally unaffected. */
-function readonly<T>(value: T, seen = new WeakSet<object>()): ReadonlyResult<T> {
+export function readonly<T>(value: T, seen = new WeakSet<object>()): ReadonlyResult<T> {
   if (typeof process !== "undefined" && process.env.NODE_ENV === "production") return value as ReadonlyResult<T>;
   if (value !== null && typeof value === "object" && !seen.has(value)
     && (Array.isArray(value) || [Object.prototype, null].includes(Object.getPrototypeOf(value)))) {

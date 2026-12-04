@@ -1,5 +1,5 @@
 import type { SchemaDefinition } from "./schema.ts";
-import type { WriteDatabase } from "./database.ts";
+import type { ReadDatabase, WriteDatabase } from "./database.ts";
 import type { SourcesOf } from "./connection-options.ts";
 import type { ReplicaConnection } from "./device-connection.ts";
 import type { SourceConnection, SourceSettings } from "./connection-options.ts";
@@ -13,6 +13,8 @@ export type DatabaseOptions<S extends SchemaDefinition, Connection, F extends Fu
 export interface TransactionOptions { readonly retries?: number }
 export interface ConnectedDatabase<S extends SchemaDefinition> extends WriteDatabase<S> {
   transaction<T>(handler: (tx: WriteDatabase<S>) => T | PromiseLike<T>, options?: TransactionOptions): Promise<T>;
+  readTransaction?<T>(handler: (tx: ReadDatabase<S>) => T | PromiseLike<T>): Promise<T>;
+  watchExternalChanges?(invalidate: () => void): () => void;
   close(): Promise<void>;
 }
 export type ConnectedDefinition<S extends SchemaDefinition> = ConnectedDatabase<S> & ([SourcesOf<S>] extends [never] ? {} : ReplicaConnection<SourcesOf<S>>);

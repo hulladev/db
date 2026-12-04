@@ -10,13 +10,14 @@
     "packages/db-postgres-darwin-arm64",
     "packages/db-postgres-linux-x64",
     "packages/db-sqlite",
+    "packages/db-d1",
     "packages/react",
     "packages/solid",
     "packages/studio",
     "packages/svelte",
     "packages/vue"
   ],
-  "smokeImports": ["@hulla/db/bindings", "@hulla/db/schema", "@hulla/db-cli/build", "@hulla/db-postgres", "@hulla/db-postgres/service", "@hulla/db-sqlite/browser", "@hulla/db-sqlite/expo"],
+  "smokeImports": ["@hulla/db/bindings", "@hulla/db/schema", "@hulla/db-cli/build", "@hulla/db-postgres", "@hulla/db-postgres/service", "@hulla/db-d1", "@hulla/db-sqlite/browser", "@hulla/db-sqlite/expo"],
   "smokeDependencies": [],
   "stagedArchives": "output/releases"
 }

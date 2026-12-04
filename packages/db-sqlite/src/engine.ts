@@ -4,7 +4,7 @@ import { schemaDescriptor } from "@hulla/db/internal/engine";
 import type { Predicate } from "@hulla/db/internal/engine";
 import type { CompiledConflict, WriteExpression } from "@hulla/db/internal/engine";
 import type { AggregateDescriptor } from "@hulla/db/internal/engine";
-import type { SQLiteDriver, SQLiteRecord, SQLiteValue } from "./driver.ts";
+import type { SQLiteExecutor, SQLiteRecord, SQLiteStatement, SQLiteValue } from "./driver.ts";
 
 export type StoredRow = Record<string, unknown>;
 export const sqliteFailure = (code: string, message: string) => new DatabaseError({ code, message });
@@ -23,11 +23,11 @@ type TableLayout = {
 export class SQLiteEngine {
   readonly tables: readonly CompiledTable[];
   readonly contract: string;
-  readonly driver: SQLiteDriver;
+  readonly driver: SQLiteExecutor;
   readonly randomBytes: (length: number) => Uint8Array;
   readonly #layout: Map<string, TableLayout>;
   source = "";
-  constructor(driver: SQLiteDriver, schema: SchemaDefinition, randomBytes: (length: number) => Uint8Array = length => {
+  constructor(driver: SQLiteExecutor, schema: SchemaDefinition, randomBytes: (length: number) => Uint8Array = length => {
     if (!globalThis.crypto?.getRandomValues) throw new TypeError("Supply randomBytes using a cryptographically secure platform RNG");
     return globalThis.crypto.getRandomValues(new Uint8Array(length));
   }) {
@@ -109,12 +109,15 @@ export class SQLiteEngine {
         await this.execute("CREATE TABLE _hulla_meta (contract TEXT NOT NULL, source TEXT NOT NULL) STRICT");
         await this.execute("CREATE TABLE _hulla_client (sequence INTEGER PRIMARY KEY AUTOINCREMENT, namespace TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, UNIQUE(namespace,kind,key)) STRICT");
         await this.execute("INSERT INTO _hulla_meta VALUES (?, ?)", [this.contract, this.source]);
-        for (const table of this.tables) await this.createTable(table);
+        for (const statement of this.schemaStatements()) await this.execute(statement);
       }
       await this.execute("COMMIT");
     } catch (error) { await this.execute("ROLLBACK"); throw error; }
   }
-  private async createTable(table: CompiledTable) {
+  *schemaStatements(): Iterable<string> {
+    for (const table of this.tables) yield* this.createTable(table);
+  }
+  private *createTable(table: CompiledTable): Iterable<string> {
     const definitions = Object.entries(table.fields).map(([name, field]) => {
       const column = this.column(table, name);
       const type = field.scalar === "int64" || field.scalar === "boolean" ? "INTEGER" : field.scalar === "float64" ? "REAL" : "TEXT";
@@ -138,16 +141,16 @@ export class SQLiteEngine {
       });
       definitions.push(`CONSTRAINT ${quote(check.name)} CHECK (${expression})`);
     }
-    await this.execute(`CREATE TABLE ${this.physical(table)} (${definitions.join(", ")}) STRICT`);
+    yield `CREATE TABLE ${this.physical(table)} (${definitions.join(", ")}) STRICT`;
     let index = 0;
     for (const unique of Object.values(table.unique)) {
       const fields = unique.fields.flatMap(name => {
         const column = this.column(table, name);
         return unique.nulls === "notDistinct" && table.fields[name]!.allowsNull ? [`(${column} IS NULL)`, `coalesce(${column}, '')`] : [column];
       });
-      await this.execute(`CREATE UNIQUE INDEX ${quote(`_hulla_u${this.tables.indexOf(table)}_${index++}`)} ON ${this.physical(table)} (${fields.join(", ")})`);
+      yield `CREATE UNIQUE INDEX ${quote(`_hulla_u${this.tables.indexOf(table)}_${index++}`)} ON ${this.physical(table)} (${fields.join(", ")})`;
     }
-    for (const item of table.indexes) await this.execute(`CREATE INDEX ${quote(`_hulla_i${this.tables.indexOf(table)}_${index++}`)} ON ${this.physical(table)} (${item.fields.map(name => this.column(table, name)).join(", ")})`);
+    for (const item of table.indexes) yield `CREATE INDEX ${quote(`_hulla_i${this.tables.indexOf(table)}_${index++}`)} ON ${this.physical(table)} (${item.fields.map(name => this.column(table, name)).join(", ")})`;
   }
   private predicate(table: CompiledTable, predicate: Predicate, parameters: SQLiteValue[]): string {
     if (predicate.kind === "constant") return predicate.value ? "1" : "0";
@@ -221,6 +224,25 @@ export class SQLiteEngine {
     const where = this.where(table, filters, parameters);
     return (await this.execute(`UPDATE ${this.physical(table)} SET ${assignments.join(", ")} WHERE ${where} RETURNING ${this.fields(table)}`, parameters)).map(row => this.decode(table, row));
   }
+  prepareRow(table: CompiledTable, input: StoredRow): StoredRow {
+    const row: StoredRow = { ...input };
+    for (const [name, field] of Object.entries(table.fields)) {
+      if (Object.hasOwn(row, name)) continue;
+      if (field.hasDefault) { const value = field.encode(field.defaultValue); row[name] = typeof value === "bigint" ? String(value) : value; }
+      else if (name === table.primaryKey) row[name] = uuid(table.keyGeneration === "uuidV4", this.randomBytes);
+    }
+    for (const [name, field] of Object.entries(table.fields)) field.decode(row[name]);
+    return row;
+  }
+
+  insertStatement(table: CompiledTable, row: StoredRow): SQLiteStatement {
+    const parameters: SQLiteValue[] = [];
+    const names = Object.keys(table.fields);
+    const values = names.map(name => this.bind(table, name, row[name], parameters));
+    const columns = names.map(name => this.column(table, name));
+    return { sql: `INSERT INTO ${this.physical(table)} (${columns.join(", ")}) VALUES (${values.join(", ")})`, parameters };
+  }
+
   async operation(operation: Record<string, unknown>): Promise<unknown> {
     const table = this.table(operation.table as string);
     const filters = (operation.filters ?? []) as Predicate[];
@@ -242,13 +264,7 @@ export class SQLiteEngine {
     const touched = new Set<string>();
     const result: StoredRow[] = [];
     for (const input of inputs) {
-      const row: StoredRow = { ...input };
-      for (const [name, field] of Object.entries(table.fields)) {
-        if (Object.hasOwn(row, name)) continue;
-        if (field.hasDefault) { const value = field.encode(field.defaultValue); row[name] = typeof value === "bigint" ? String(value) : value; }
-        else if (name === table.primaryKey) row[name] = uuid(table.keyGeneration === "uuidV4", this.randomBytes);
-      }
-      for (const [name, field] of Object.entries(table.fields)) field.decode(row[name]);
+      const row = this.prepareRow(table, input);
       if (conflict) {
         const nullsDistinct = conflict.fields.some(name => row[name] === null) && Object.values(table.unique).some(unique => unique.nulls === "distinct" && unique.fields.length === conflict.fields.length && unique.fields.every(name => conflict.fields.includes(name)));
         const matches = nullsDistinct ? [] : await this.read(table, conflict.fields.map(name => ({ kind: "compare", field: name, operator: row[name] === null ? "is" : "=", operand: { kind: "value", value: row[name] } })));
@@ -261,10 +277,8 @@ export class SQLiteEngine {
           continue;
         }
       }
-      const parameters: SQLiteValue[] = [];
-      const names = Object.keys(table.fields);
-      const values = names.map(name => this.bind(table, name, row[name], parameters));
-      await this.execute(`INSERT INTO ${this.physical(table)} (${names.map(name => this.column(table, name)).join(", ")}) VALUES (${values.join(", ")})`, parameters);
+      const statement = this.insertStatement(table, row);
+      await this.execute(statement.sql, statement.parameters);
       touched.add(String(row[table.primaryKey]));
       result.push(row);
     }

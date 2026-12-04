@@ -43,11 +43,12 @@ jobs:
       - run: cargo build -p hulladb_js --locked
       - run: make sdk-check
       - run: bun run --cwd packages/db-sqlite test
+      - run: bun run --cwd packages/db-d1 test
       - run: bun run test:bindings
       - run: bun run test:auth
       - name: Check framework and auth types
         run: |
-          for package in db-cli db-postgres db-sqlite react vue svelte solid better-auth studio; do
+          for package in db-cli db-postgres db-sqlite db-d1 react vue svelte solid better-auth studio; do
             bun run --cwd "packages/$package" typecheck
           done
       - run: bun run build

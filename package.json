@@ -6,7 +6,7 @@
   ],
   "type": "module",
   "scripts": {
-    "build": "bun run --cwd packages/db build && bun run --cwd packages/db-postgres build && bun run --cwd packages/db-sqlite build && bun run --cwd packages/db-cli build && bun run --cwd packages/studio build && bun run --cwd packages/react build && bun run --cwd packages/vue build && bun run --cwd packages/svelte build && bun run --cwd packages/solid build && bun run --cwd packages/better-auth build",
+    "build": "bun run --cwd packages/db build && bun run --cwd packages/db-postgres build && bun run --cwd packages/db-sqlite build && bun run --cwd packages/db-d1 build && bun run --cwd packages/db-cli build && bun run --cwd packages/studio build && bun run --cwd packages/react build && bun run --cwd packages/vue build && bun run --cwd packages/svelte build && bun run --cwd packages/solid build && bun run --cwd packages/better-auth build",
     "test:bindings": "bun --conditions=hulladb-source test packages/db/tests/bindings.test.ts && bun run --cwd packages/react test && bun run --cwd packages/vue test && bun run --cwd packages/svelte test && bun run --cwd packages/solid test",
     "test:auth": "bun run --cwd packages/better-auth test",
     "release:npm": "bun scripts/release/npm.ts",

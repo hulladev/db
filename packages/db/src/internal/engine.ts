@@ -2,7 +2,7 @@
 export { transactionDatabase } from "../database.ts";
 export type { WriteDatabase } from "../database.ts";
 export { DatabaseError, failStorageStartup } from "../error.ts";
-export { compileSchema } from "../schema.ts";
+export { compileSchema, prepareInsert, parsePatch } from "../schema.ts";
 export type { SchemaDefinition, CompiledTable } from "../schema.ts";
 export { schemaDescriptor } from "../schema-contract.ts";
 export type { Predicate } from "../filters.ts";
@@ -17,3 +17,4 @@ export type { SourcesOf } from "../connection-options.ts";
 export { captureHostDatabase } from "../database-capture-host.ts";
 export { registerStorageExecution, registerStorageChanges } from "../storage-execution.ts";
 export type { StorageExecution, StorageChange } from "../storage-execution.ts";
+export { QueryOperation, MutationOperation, readonly as readonlyResult } from "../handles.ts";

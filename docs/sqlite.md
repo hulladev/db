@@ -143,7 +143,10 @@ to another schema reject before opening a driver. For different schemas, share
 ordinary business logic or factories producing fresh declarations for each schema.
 
 Local query subscriptions react to committed writes through their instance and
-replica materialization. They do not monitor arbitrary external SQLite connections.
+replica materialization. While an instance has active query subscribers, it checks
+SQLite’s connection-local `PRAGMA data_version` every 500 ms for commits by other
+connections. Read-only handlers use deferred read transactions and hold a stable
+snapshot while a writer is active in WAL mode.
 SQLite serializes complete local handler invocations and bounds their pending
 queue. Explicit transaction callbacks use only the supplied `tx`, await every
 operation, and must finish before root access or close. Errors still abort a
@@ -351,3 +354,5 @@ There are bounded snapshot and intent budgets (128 entries and 16 MiB per kind);
 capacity errors require application acknowledgement or explicit removal. Transport
 connectivity and query `isStale`/`isOptimistic` indicators are distinct from local
 instance readiness. Per-source observable connection state remains work.
+
+Cloudflare-hosted SQLite uses the [D1 provider](../packages/db-d1/README.md).
