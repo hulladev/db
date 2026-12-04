@@ -285,10 +285,77 @@ test('SQLite readers keep a committed WAL snapshot while another connection hold
   }
 });
 
+test('SQLite watches refresh for committed dependencies, including cascades and explicit callbacks', async () => {
+  const local = defineSchema({
+    parents: defineTable({ name: v.string() }),
+    children: defineTable({ parent: v.id('parents', { onDelete: 'cascade' }), label: v.string() }),
+    unrelated: defineTable({ value: v.string() }),
+  });
+  let reads = 0;
+  let externalValue = 'before callback';
+  const list = local.query(async ({ db }) => {
+    reads++;
+    const rows = await db.select('children', ['label']).orderBy('label');
+    return { labels: rows.map(row => row.label), externalValue };
+  });
+  const barrier = local.query(() => true);
+  const unrelated = local.mutation(({ db }) => db.insert('unrelated', { value: 'named write' }));
+  const deleteParents = local.mutation(({ db }) => db.delete('parents').where(true).affectedRows());
+  const rollback = local.mutation(async ({ db }) => {
+    await db.delete('children').where(true).affectedRows();
+    throw new Error('rollback');
+  });
+  const db = sqlite.initialize({ filename: ':memory:', schema: local, functions: { list, barrier, unrelated, deleteParents, rollback } });
+  type Snapshot = { readonly labels: readonly string[]; readonly externalValue: string };
+  let next = Promise.withResolvers<Snapshot>();
+  const stop = db.functions.list.subscribe(state => {
+    if (state.status === 'success') next.resolve(state.data);
+    if (state.status === 'error') next.reject(state.error);
+  });
+  try {
+    expect((await next.promise).labels).toEqual([]);
+    const parent = await db.insert('parents', { name: 'parent' });
+    await db.insert('unrelated', { value: 'direct write' });
+    await db.functions.unrelated();
+    await db.functions.barrier();
+    expect(reads).toBe(1);
+
+    next = Promise.withResolvers<Snapshot>();
+    await db.insert('children', { parent: parent.id, label: 'child' });
+    expect((await next.promise).labels).toEqual(['child']);
+    await expect(Promise.resolve(db.functions.rollback())).rejects.toThrow('rollback');
+    await db.functions.unrelated();
+    await db.functions.barrier();
+    expect(reads).toBe(2);
+
+    next = Promise.withResolvers<Snapshot>();
+    expect(await db.functions.deleteParents()).toBe(1);
+    expect((await next.promise).labels).toEqual([]);
+
+    next = Promise.withResolvers<Snapshot>();
+    await db.transaction(() => { externalValue = 'after callback'; });
+    expect(await next.promise).toEqual({ labels: [], externalValue: 'after callback' });
+    expect(reads).toBe(4);
+  } finally { stop(); await db.close(); }
+});
+
 test('a live SQLite query observes another instance’s commit and excludes its rolled-back mutation', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'hulla-live-sqlite-'));
   const filename = join(directory, 'tasks.sqlite');
-  const reader = sqlite.initialize({ filename, schema, functions: declarations });
+  let inTransaction = false;
+  const pollTransactions: boolean[] = [];
+  const reader = sqlite.initialize({ schema, functions: declarations, async open() {
+    const driver = await bunSQLiteDriver(filename);
+    return {
+      execute(sql, parameters) {
+        if (sql === 'PRAGMA data_version') pollTransactions.push(inTransaction);
+        if (sql.startsWith('BEGIN')) inTransaction = true;
+        if (sql === 'COMMIT' || sql === 'ROLLBACK') inTransaction = false;
+        return driver.execute(sql, parameters);
+      },
+      close: () => driver.close(),
+    };
+  } });
   let writer: typeof reader | undefined;
   let stop: (() => void) | undefined;
   try {
@@ -311,6 +378,8 @@ test('a live SQLite query observes another instance’s commit and excludes its 
     await writer.functions.create({ title: 'From another connection' });
     await committed.promise;
     expect(snapshots.at(-1)).toEqual(['From another connection']);
+    expect(pollTransactions.length).toBeGreaterThanOrEqual(2);
+    expect(pollTransactions).not.toContain(true);
   } finally {
     stop?.();
     await writer?.close();
