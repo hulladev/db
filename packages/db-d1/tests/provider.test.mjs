@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,14 +26,18 @@ function events(response) {
   };
 }
 
-test("D1 mutations commit atomically, deduplicate retries and refresh live queries across Worker requests", { timeout: 20000 }, async t => {
+async function setupWorker(t, worker) {
   const directory = await mkdtemp(join(tmpdir(), "hulla-d1-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const scriptPath = join(directory, "worker.mjs");
-  execFileSync("bun", ["build", "tests/worker.ts", "--conditions=hulladb-source", "--target=browser", "--outfile", scriptPath]);
+  execFileSync("bun", ["build", worker, "--conditions=hulladb-source", "--target=browser", "--outfile", scriptPath]);
   const mf = new Miniflare({ modules: true, modulesRoot: directory, scriptPath, compatibilityDate: "2025-11-18", d1Databases: ["DB"] });
   t.after(() => mf.dispose());
-  const call = path => mf.dispatchFetch("http://worker" + path);
+  return { mf, call: path => mf.dispatchFetch("http://worker" + path) };
+}
+
+test("D1 mutations commit atomically, deduplicate retries and refresh live queries across Worker requests", { timeout: 20000 }, async t => {
+  const { mf, call } = await setupWorker(t, "tests/worker.ts");
   assert.equal((await call("/init")).status, 200);
   assert.equal((await call("/init")).status, 200);
   assert.deepEqual((await Promise.all([call("/empty"), call("/empty")])).map(r => r.status), [200, 200]);
@@ -59,6 +63,34 @@ test("D1 mutations commit atomically, deduplicate retries and refresh live queri
   try {
     assert.deepEqual(await reconnected.read(), ["21", "31"]);
   } finally { await reconnected.cancel(); }
+  const binding = await mf.getD1Database("DB");
+  await binding.exec("CREATE TABLE access_policy (scope TEXT)");
+  assert.equal((await call("/authorized")).status, 403);
+  await binding.exec("INSERT INTO access_policy VALUES ('alpha')");
+  const authorized = await call("/authorized");
+  const data = authorized.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    assert.equal((await data.read()).value, 'data: [{"price":"21"}]\n\n');
+    // A changed scope retires an idle stream before any data for the next scope can be sent.
+    await binding.exec("UPDATE access_policy SET scope='beta'");
+    assert.equal((await data.read()).value, "event: access-revoked\ndata: null\n\n");
+    assert.equal((await data.read()).done, true);
+  } finally { await data.cancel(); }
+  // Exercise an EventSource implementation across actual HTTP requests and clean EOF.
+  const url = new URL("/authorized-reconnect", await mf.ready);
+  await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--experimental-eventsource", "--input-type=module", "-e", `
+      const source = new EventSource(process.argv[1]);
+      let snapshots = 0;
+      const timer = setTimeout(() => { source.close(); process.exitCode = 1; }, 12000);
+      source.onmessage = event => {
+        if (JSON.parse(event.data)[0].price !== "31") process.exit(1);
+        if (++snapshots === 2) { clearTimeout(timer); source.close(); }
+      };
+    `, url.href], { stdio: "inherit" });
+    child.on("error", reject);
+    child.on("exit", code => code === 0 ? resolve() : reject(new Error("EventSource reconnect failed")));
+  });
   assert.equal((await call("/attach")).status, 200);
   const pair = events(await call("/watch-pair"));
   try {
@@ -76,4 +108,40 @@ test("D1 mutations commit atomically, deduplicate retries and refresh live queri
     assert.deepEqual(retired.map(event => event.error), ["live_reconnect", "live_reconnect"]);
     assert.equal(retired[1].polls + retired[1].snapshots, 32);
   } finally { await pair.cancel(); }
+});
+
+test("Wrangler migration SQL preserves rows, keys, foreign keys, 64-bit defaults and retry receipts", async t => {
+  const { mf, call } = await setupWorker(t, "tests/migrations.ts");
+  const binding = await mf.getD1Database("DB");
+  async function apply(path) {
+    const sql = await (await call(path)).text();
+    // Generated statements each occupy one line in this fixture. Wrangler submits the file atomically.
+    await binding.batch(sql.trimEnd().split("\n").map(line => binding.prepare(line)));
+  }
+  await apply("/initial");
+  const id = await (await call("/seed")).json();
+  await apply("/upgrade");
+  const response = await call("/read");
+  const current = await response.json();
+  const bookmark = response.headers.get("x-d1-bookmark");
+  // A local D1 implementation may return null for a session bookmark.
+  if (bookmark) {
+    const resumed = await mf.dispatchFetch("http://worker/read", { headers: { "x-d1-bookmark": bookmark } });
+    assert.deepEqual(await resumed.json(), current);
+  }
+  assert.equal(current.id, id);
+  assert.equal(current.name, "Ada");
+  assert.equal(current.description, "It's new");
+  assert.equal(current.rank, "9223372036854775807");
+  assert.equal(current.books[0].author, id);
+  assert.equal(current.books[0].editor, null);
+  const links = await binding.prepare("PRAGMA foreign_key_list('_hulla_t0')").all();
+  assert.equal(links.results.length, 2);
+  assert.ok(links.results.every(link => link.table === "_hulla_t1" && link.to === "c3"));
+  assert.equal(current.revision, "2");
+  assert.deepEqual(await (await call("/retry")).json(), current);
+  assert.ok(await binding.prepare("SELECT digest FROM _hulla_d1_receipts WHERE request_id='seed'").first("digest"));
+  await assert.rejects(apply("/upgrade"), /constraint/i);
+  assert.deepEqual(await (await call("/read")).json(), current);
+  assert.equal((await call("/destructive")).status, 409);
 });

@@ -1,5 +1,5 @@
 import { defineSchema, defineTable, v } from "@hulla/db";
-import { d1 } from "@hulla/db-d1";
+import { d1, liveResponse } from "@hulla/db-d1";
 import type { D1Database } from "@cloudflare/workers-types";
 
 const offers = defineTable({ sku: v.string(), price: v.int64({ mode: "bigint" }) }, { primaryKey: "sku", keyGeneration: "none" });
@@ -45,6 +45,14 @@ export default {
       return Response.json({ code: "unexpected_success" });
     }
     const db = await d1(options);
+    if (path.startsWith("/authorized")) {
+      const limited = path === "/authorized-reconnect" ? await d1({ ...options, liveCallLimit: 1 }) : db;
+      return liveResponse(request, {
+        authorize: async () => (await env.DB.prepare("SELECT scope FROM access_policy").first<string>("scope")),
+        query: scope => limited.live(q => q.select("offers", ["price"]).where("sku", "=", scope), { pollIntervalMs: 30 }),
+        recheckIntervalMs: 40,
+      });
+    }
     if (path === "/list") return Response.json({
       revision: await db.revision(),
       prices: (await db.select("offers").orderBy("sku")).map(row => String(row.price)),
@@ -54,19 +62,11 @@ export default {
       return Response.json(rows.map(row => ({ ...row, price: String(row.price) })));
     }
     if (path === "/watch") {
-      const handle = db.live(q => q.select("offers").orderBy("sku"), { pollIntervalMs: 20 });
-      let stop: (() => void) | undefined;
-      const body = new ReadableStream({
-        start(controller) {
-          const encode = new TextEncoder();
-          stop = handle.subscribe(state => {
-            if (state.status === "success") controller.enqueue(encode.encode(`data: ${JSON.stringify(state.data.map(row => String(row.price)))}\n\n`));
-            if (state.status === "error") controller.error(state.error);
-          });
-        },
-        cancel() { stop?.(); },
+      return liveResponse(request, {
+        authorize: () => "public-prices",
+        query: () => db.live(q => q.select("offers").orderBy("sku"), { pollIntervalMs: 20 }),
+        serialize: rows => rows.map(row => String(row.price)),
       });
-      return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-transform" } });
     }
     if (path === "/watch-pair") {
       const first = db.live(q => q.select("notes").orderBy("label"), { pollIntervalMs: 30 });

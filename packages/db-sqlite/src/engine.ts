@@ -54,25 +54,16 @@ function layoutFor(schema: SchemaDefinition) {
   return compiled;
 }
 
-export class SQLiteEngine {
+export class SQLiteLayout {
   readonly tables: readonly CompiledTable[];
   readonly contract: string;
-  readonly driver: SQLiteExecutor;
-  readonly randomBytes: (length: number) => Uint8Array;
   readonly #layout: Map<string, TableLayout>;
-  source = "";
-  constructor(driver: SQLiteExecutor, schema: SchemaDefinition, randomBytes: (length: number) => Uint8Array = length => {
-    if (!globalThis.crypto?.getRandomValues) throw new TypeError("Supply randomBytes using a cryptographically secure platform RNG");
-    return globalThis.crypto.getRandomValues(new Uint8Array(length));
-  }) {
-    this.driver = driver;
-    this.randomBytes = randomBytes;
+  constructor(schema: SchemaDefinition) {
     const compiled = layoutFor(schema);
     this.tables = compiled.tables;
     this.#layout = compiled.layout;
     this.contract = compiled.contract;
   }
-  execute(sql: string, parameters: readonly SQLiteValue[] = []) { return Promise.resolve(this.driver.execute(sql, parameters)); }
   table(name: string) {
     const table = this.#layout.get(name)?.table;
     if (!table) throw new TypeError(`Unknown table ${name}`);
@@ -127,6 +118,62 @@ export class SQLiteEngine {
   envelope(row: StoredRow, projection?: string[]) {
     return { row: projection ? Object.fromEntries(projection.map(name => [name, row[name]])) : row, version: "1" };
   }
+  *schemaStatements(): Iterable<string> {
+    for (const table of this.tables) yield* this.createTable(table);
+  }
+  columnDefinition(table: CompiledTable, name: string) {
+    const field = table.fields[name]!;
+    const column = this.column(table, name);
+    const type = field.scalar === "int64" || field.scalar === "boolean" ? "INTEGER" : field.scalar === "float64" ? "REAL" : "TEXT";
+    const checks: string[] = [];
+    if (field.scalar === "boolean") checks.push(`${column} IN (0, 1)`);
+    if (field.scalar === "json") checks.push(`json_valid(${column})`);
+    if (field.constraints?.min !== undefined) checks.push(`${field.scalar === "string" ? `length(${column})` : column} >= ${checkLiteral(field.constraints.min)}`);
+    if (field.constraints?.max !== undefined) checks.push(`${field.scalar === "string" ? `length(${column})` : column} <= ${checkLiteral(field.constraints.max)}`);
+    if (field.constraints?.oneOf) checks.push(`${column} IN (${field.constraints.oneOf.map(checkLiteral).join(", ")})`);
+    let reference = "";
+    if (field.target !== undefined) {
+      const target = this.table(field.target as string);
+      reference = ` REFERENCES ${this.physical(target)} (${this.column(target, target.primaryKey)}) ON DELETE ${{ restrict: "RESTRICT", cascade: "CASCADE", setNull: "SET NULL" }[field.onDelete ?? "restrict"]} DEFERRABLE INITIALLY DEFERRED`;
+    }
+    return `${column} ${type}${field.allowsNull ? "" : " NOT NULL"}${name === table.primaryKey ? " PRIMARY KEY" : ""}${reference}${checks.map(check => ` CHECK (${check})`).join("")}`;
+  }
+  *createTable(table: CompiledTable): Iterable<string> {
+    const definitions = Object.keys(table.fields).map(name => this.columnDefinition(table, name));
+
+    for (const check of table.checks) {
+      let expression = check.parts[0]!;
+      check.operands.forEach((operand, index) => {
+        expression += ("field" in operand ? this.column(table, operand.field) : checkLiteral(operand.value)) + check.parts[index + 1]!;
+      });
+      definitions.push(`CONSTRAINT ${quote(check.name)} CHECK (${expression})`);
+    }
+    yield `CREATE TABLE ${this.physical(table)} (${definitions.join(", ")}) STRICT`;
+    let index = 0;
+    for (const unique of Object.values(table.unique)) {
+      const fields = unique.fields.flatMap(name => {
+        const column = this.column(table, name);
+        return unique.nulls === "notDistinct" && table.fields[name]!.allowsNull ? [`(${column} IS NULL)`, `coalesce(${column}, '')`] : [column];
+      });
+      yield `CREATE UNIQUE INDEX ${quote(`_hulla_u${this.tables.indexOf(table)}_${index++}`)} ON ${this.physical(table)} (${fields.join(", ")})`;
+    }
+    for (const item of table.indexes) yield `CREATE INDEX ${quote(`_hulla_i${this.tables.indexOf(table)}_${index++}`)} ON ${this.physical(table)} (${item.fields.map(name => this.column(table, name)).join(", ")})`;
+  }
+}
+
+export class SQLiteEngine extends SQLiteLayout {
+  readonly driver: SQLiteExecutor;
+  readonly randomBytes: (length: number) => Uint8Array;
+  source = "";
+  constructor(driver: SQLiteExecutor, schema: SchemaDefinition, randomBytes: (length: number) => Uint8Array = length => {
+    if (!globalThis.crypto?.getRandomValues) throw new TypeError("Supply randomBytes using a cryptographically secure platform RNG");
+    return globalThis.crypto.getRandomValues(new Uint8Array(length));
+  }) {
+    super(schema);
+    this.driver = driver;
+    this.randomBytes = randomBytes;
+  }
+  execute(sql: string, parameters: readonly SQLiteValue[] = []) { return Promise.resolve(this.driver.execute(sql, parameters)); }
   private async configure() {
     await this.execute("PRAGMA foreign_keys = ON");
     const flags = await this.execute("PRAGMA foreign_keys");
@@ -156,44 +203,6 @@ export class SQLiteEngine {
       }
       await this.execute("COMMIT");
     } catch (error) { await this.execute("ROLLBACK"); throw error; }
-  }
-  *schemaStatements(): Iterable<string> {
-    for (const table of this.tables) yield* this.createTable(table);
-  }
-  private *createTable(table: CompiledTable): Iterable<string> {
-    const definitions = Object.entries(table.fields).map(([name, field]) => {
-      const column = this.column(table, name);
-      const type = field.scalar === "int64" || field.scalar === "boolean" ? "INTEGER" : field.scalar === "float64" ? "REAL" : "TEXT";
-      const checks: string[] = [];
-      if (field.scalar === "boolean") checks.push(`${column} IN (0, 1)`);
-      if (field.scalar === "json") checks.push(`json_valid(${column})`);
-      if (field.constraints?.min !== undefined) checks.push(`${field.scalar === "string" ? `length(${column})` : column} >= ${checkLiteral(field.constraints.min)}`);
-      if (field.constraints?.max !== undefined) checks.push(`${field.scalar === "string" ? `length(${column})` : column} <= ${checkLiteral(field.constraints.max)}`);
-      if (field.constraints?.oneOf) checks.push(`${column} IN (${field.constraints.oneOf.map(checkLiteral).join(", ")})`);
-      let reference = "";
-      if (field.target !== undefined) {
-        const target = this.table(field.target as string);
-        reference = ` REFERENCES ${this.physical(target)} (${this.column(target, target.primaryKey)}) ON DELETE ${{ restrict: "RESTRICT", cascade: "CASCADE", setNull: "SET NULL" }[field.onDelete ?? "restrict"]} DEFERRABLE INITIALLY DEFERRED`;
-      }
-      return `${column} ${type}${field.allowsNull ? "" : " NOT NULL"}${name === table.primaryKey ? " PRIMARY KEY" : ""}${reference}${checks.map(check => ` CHECK (${check})`).join("")}`;
-    });
-    for (const check of table.checks) {
-      let expression = check.parts[0]!;
-      check.operands.forEach((operand, index) => {
-        expression += ("field" in operand ? this.column(table, operand.field) : checkLiteral(operand.value)) + check.parts[index + 1]!;
-      });
-      definitions.push(`CONSTRAINT ${quote(check.name)} CHECK (${expression})`);
-    }
-    yield `CREATE TABLE ${this.physical(table)} (${definitions.join(", ")}) STRICT`;
-    let index = 0;
-    for (const unique of Object.values(table.unique)) {
-      const fields = unique.fields.flatMap(name => {
-        const column = this.column(table, name);
-        return unique.nulls === "notDistinct" && table.fields[name]!.allowsNull ? [`(${column} IS NULL)`, `coalesce(${column}, '')`] : [column];
-      });
-      yield `CREATE UNIQUE INDEX ${quote(`_hulla_u${this.tables.indexOf(table)}_${index++}`)} ON ${this.physical(table)} (${fields.join(", ")})`;
-    }
-    for (const item of table.indexes) yield `CREATE INDEX ${quote(`_hulla_i${this.tables.indexOf(table)}_${index++}`)} ON ${this.physical(table)} (${item.fields.map(name => this.column(table, name)).join(", ")})`;
   }
   private predicate(table: CompiledTable, predicate: Predicate, parameters: SQLiteValue[]): string {
     if (predicate.kind === "constant") return predicate.value ? "1" : "0";

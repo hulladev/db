@@ -1,7 +1,8 @@
+import { authoritative, initialStatements, migration } from "./migration.ts";
 import { liveQueries } from "./live.ts";
 import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, SchemaDefinition } from "@hulla/db";
 import {
-  DatabaseError, MutationOperation, parsePatch, prepareInsert, replicaSources, transactionDatabase,
+  DatabaseError, MutationOperation, parsePatch, prepareInsert, transactionDatabase,
   type CompiledTable,
 } from "@hulla/db/internal/engine";
 import {
@@ -56,9 +57,7 @@ export interface D1DatabaseHandle<S extends SchemaDefinition> extends ReadDataba
 }
 
 async function open<S extends SchemaDefinition, P extends Prepared>({ schema, binding, liveCallLimit = 32 }: Options<S, P>, initialize: boolean): Promise<D1DatabaseHandle<S>> {
-  if (Object.values(schema.tables).some(table => replicaSources.has(table))) {
-    throw new TypeError("D1 requires authoritative tables");
-  }
+  authoritative(schema);
   if (!Number.isSafeInteger(liveCallLimit) || liveCallLimit < 1) throw new RangeError("liveCallLimit must be a positive integer");
   const storage = executor(binding);
   const engine = new SQLiteEngine(storage, schema);
@@ -66,13 +65,7 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
   const exists = async () => (await storage.execute("SELECT name FROM sqlite_schema WHERE name = ?", [marker])).length > 0;
   if (initialize && !await exists()) {
     try {
-      await storage.batch([
-        { sql: `CREATE TABLE ${marker} (id INTEGER PRIMARY KEY CHECK(id = 1), contract TEXT NOT NULL, revision INTEGER NOT NULL) STRICT` },
-        { sql: `INSERT INTO ${marker} VALUES (1, ?, 0)`, parameters: [engine.contract] },
-        { sql: "CREATE TABLE _hulla_d1_receipts (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT" },
-        { sql: "CREATE TABLE _hulla_d1_table_revisions (name TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT" },
-        ...Array.from(engine.schemaStatements(), sql => ({ sql })),
-      ]);
+      await storage.batch(initialStatements(engine));
     } catch (error) {
       // A concurrent initializer can win the whole DDL batch.
       if (!await exists()) throw error;
@@ -81,11 +74,12 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
   const [meta] = await storage.execute(`SELECT contract FROM ${marker} WHERE id = 1`);
   if (meta?.contract !== engine.contract) throw new DatabaseError({ code: "schema_mismatch", message: "D1 schema differs from the application contract" });
   const markers = "_hulla_d1_table_revisions";
-  type Command = { table: CompiledTable; statement: SQLiteStatement; deleting: boolean };
+  // Bind a receipt to logical field names and wire values, which survive physical column renames.
+  type Command = { table: CompiledTable; statement: SQLiteStatement; method: string; fields: (string | undefined)[] };
   const commands = new WeakMap<D1Write, Command>();
-  function write<K>(table: CompiledTable, key: K, statement: SQLiteStatement, deleting = false): D1Write<K> {
+  function write<K>(table: CompiledTable, key: K, statement: SQLiteStatement, method: string, fields: (string | undefined)[]): D1Write<K> {
     const command: D1Write<K> = Object.freeze({ key, [writeBrand]: true as const });
-    commands.set(command, { table, statement, deleting });
+    commands.set(command, { table, statement, method, fields });
     return command;
   }
   function encode(table: CompiledTable, name: string, value: unknown) {
@@ -107,7 +101,8 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
       sql += assignments.length ? `DO UPDATE SET ${assignments.join(", ")}` : "DO NOTHING";
     }
     const key = table.fields[table.primaryKey]!.decode(row[table.primaryKey]) as Id<S, T>;
-    return write(table, key, { ...statement, sql });
+    return write(table, key, { ...statement, sql }, upsert ? "upsert" : "insert",
+      Object.keys(table.fields).map(field => field === table.primaryKey || Object.hasOwn(input, field) ? field : undefined));
   }
   const read = transactionDatabase(schema, false, operation => engine.operation(operation)) as ReadDatabase<S>;
   const head = { sql: `SELECT CAST(revision AS TEXT) AS revision FROM ${marker} WHERE id = 1` };
@@ -124,28 +119,38 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
       update<T extends Table<S>>(name: T, key: Id<S, T>, patch: Patch<S, T>) {
         const table = engine.table(name);
         const parameters: SQLiteValue[] = [];
-        const assignments = Object.entries(parsePatch(schema, name, patch)).map(([field, value]) =>
+        const values = parsePatch(schema, name, patch);
+        const assignments = Object.entries(values).map(([field, value]) =>
           `${engine.column(table, field)} = ${engine.bind(table, field, encode(table, field, value), parameters)}`);
         if (!assignments.length) throw new TypeError("D1 updates require at least one field");
         const primary = table.primaryKey;
         const where = `${engine.column(table, primary)} = ${engine.bind(table, primary, encode(table, primary, key), parameters)}`;
-        return write(table, key, { sql: `UPDATE ${engine.physical(table)} SET ${assignments.join(", ")} WHERE ${where}`, parameters });
+        return write(table, key, { sql: `UPDATE ${engine.physical(table)} SET ${assignments.join(", ")} WHERE ${where}`, parameters }, "update", [...Object.keys(values), primary]);
       },
       delete<T extends Table<S>>(name: T, key: Id<S, T>) {
         const table = engine.table(name);
         const parameters: SQLiteValue[] = [];
         const primary = table.primaryKey;
         const where = `${engine.column(table, primary)} = ${engine.bind(table, primary, encode(table, primary, key), parameters)}`;
-        return write(table, key, { sql: `DELETE FROM ${engine.physical(table)} WHERE ${where}`, parameters }, true);
+        return write(table, key, { sql: `DELETE FROM ${engine.physical(table)} WHERE ${where}`, parameters }, "delete", [primary]);
       },
     },
     batch(writes: readonly D1Write[], options?: { requestId?: string }): MutationHandle<void> {
       return new MutationOperation<void>(async () => {
         const affected = new Set<string>();
+        const payload: unknown[] = [];
         const statements = writes.map(command => {
           const prepared = commands.get(command);
           if (!prepared) throw new TypeError("D1 write belongs to another database handle");
-          engine.markWritten(affected, prepared.table.name, prepared.deleting);
+          engine.markWritten(affected, prepared.table.name, prepared.method === "delete");
+          if (options?.requestId !== undefined) {
+            const values: [string, SQLiteValue][] = [];
+            for (const [i, field] of prepared.fields.entries()) {
+              if (field !== undefined) values.push([field, prepared.statement.parameters![i]!]);
+            }
+            values.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+            payload.push([prepared.method, prepared.table.name, values]);
+          }
           return prepared.statement;
         });
         if (statements.length) statements.push({ sql: `UPDATE ${marker} SET revision = revision + 1 WHERE id = 1` });
@@ -160,7 +165,7 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
           return;
         }
         if (typeof requestId !== "string" || !requestId.length || requestId.length > 512) throw new RangeError("Invalid D1 requestId");
-        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(statements)));
+        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
         const digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
         try {
           await storage.batch([
@@ -186,5 +191,7 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
 
 export const d1 = Object.assign(
   <S extends SchemaDefinition, P extends Prepared>(options: Options<S, P>) => open(options, false),
-  { initialize: <S extends SchemaDefinition, P extends Prepared>(options: Options<S, P>) => open(options, true) },
+  { migration, initialize: <S extends SchemaDefinition, P extends Prepared>(options: Options<S, P>) => open(options, true) },
 );
+
+export { liveResponse } from "./response.ts";
