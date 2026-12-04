@@ -153,5 +153,6 @@ indexes and unique constraints are preserved. Better Auth owns generated opaque
 string IDs and function defaults. Numeric IDs, non-primary-key references,
 unsupported deletion policies and skipped schema management fail explicitly.
 Native Better Auth joins are unsupported; leave `advanced.database.joins` off to
-use its portable fallback. Its offset reads use an ordered prefix and remain
-subject to database row/byte budgets; application lists should use cursor paging.
+use its portable fallback. The database applies offsets after filtering and
+ordering, so only the requested page is fetched under the database row and byte
+budgets. Bulk updates and deletes return affected-row counts.
