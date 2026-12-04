@@ -18,6 +18,7 @@ type TableLayout = {
   columns: Map<string, string>;
   fields: [string, CompiledTable["fields"][string]][];
   selection: string;
+  selections: Map<string, string>;
 };
 
 export class SQLiteEngine {
@@ -37,11 +38,11 @@ export class SQLiteEngine {
     this.#layout = new Map(this.tables.map((table, index) => {
       const fields = Object.entries(table.fields);
       const columns = new Map(fields.map(([name], index) => [name, quote(`c${index}`)]));
-      const selection = fields.map(([name, field]) => {
+      const selections = new Map(fields.map(([name, field]) => {
         const column = columns.get(name)!;
-        return `${field.scalar === "int64" ? `CAST(${column} AS TEXT)` : column} AS ${quote(name)}`;
-      }).join(", ");
-      return [table.name, { table, physical: quote(`_hulla_t${index}`), columns, fields, selection }];
+        return [name, `${field.scalar === "int64" ? `CAST(${column} AS TEXT)` : column} AS ${quote(name)}`];
+      }));
+      return [table.name, { table, physical: quote(`_hulla_t${index}`), columns, fields, selections, selection: [...selections.values()].join(", ") }];
     }));
     this.contract = JSON.stringify(schemaDescriptor(schema));
     if (this.tables.some(table => typeof table.keyGeneration === "object"))
@@ -68,11 +69,17 @@ export class SQLiteEngine {
     else throw new TypeError("Invalid SQLite wire value");
     return field.scalar === "int64" ? "CAST(? AS INTEGER)" : "?";
   }
-  fields(table: CompiledTable) {
-    return this.#layout.get(table.name)!.selection;
+  fields(table: CompiledTable, projection?: readonly string[]) {
+    const layout = this.#layout.get(table.name)!;
+    return projection ? projection.map(name => {
+      const field = layout.selections.get(name);
+      if (field === undefined) throw new TypeError(`Unknown field ${table.name}.${name}`);
+      return field;
+    }).join(", ") : layout.selection;
   }
-  decode(table: CompiledTable, value: SQLiteRecord): StoredRow {
-    return Object.fromEntries(this.#layout.get(table.name)!.fields.map(([name, field]) => {
+  decode(table: CompiledTable, value: SQLiteRecord, projection?: readonly string[]): StoredRow {
+    const fields = projection ? projection.map(name => [name, table.fields[name]!] as const) : this.#layout.get(table.name)!.fields;
+    return Object.fromEntries(fields.map(([name, field]) => {
       let item: unknown = value[name];
       if (item !== null && field.scalar === "json") item = JSON.parse(item as string);
       if (item !== null && field.scalar === "boolean") item = item === 1;
@@ -206,23 +213,41 @@ export class SQLiteEngine {
     if (!items.some(item => item.field === table.primaryKey)) items.push({ field: table.primaryKey, direction: items.at(-1)?.direction ?? "asc" });
     return items;
   }
-  async read(table: CompiledTable, filters: Predicate[], order: Sort[] = [], limit: number | null = null): Promise<StoredRow[]> {
+  async read(table: CompiledTable, filters: Predicate[], order: Sort[] = [], limit: number | null = null, offset = 0, projection?: readonly string[]): Promise<StoredRow[]> {
     const parameters: SQLiteValue[] = [];
     const where = this.where(table, filters, parameters);
     const sort = this.order(table, order).map(item => `${this.column(table, item.field)} ${item.direction.toUpperCase()} NULLS ${item.direction === "asc" ? "LAST" : "FIRST"}`).join(", ");
-    return (await this.execute(`SELECT ${this.fields(table)} FROM ${this.physical(table)} WHERE ${where} ORDER BY ${sort}${limit === null ? "" : ` LIMIT ${limit}`}`, parameters)).map(row => this.decode(table, row));
+    let sql = `SELECT ${this.fields(table, projection)} FROM ${this.physical(table)} WHERE ${where} ORDER BY ${sort}`;
+    if (limit !== null || offset) {
+      sql += " LIMIT ?";
+      parameters.push(limit ?? -1);
+    }
+    if (offset) {
+      sql += " OFFSET ?";
+      parameters.push(offset);
+    }
+    return (await this.execute(sql, parameters)).map(row => this.decode(table, row, projection));
   }
   private expression(table: CompiledTable, name: string, node: WriteExpression, parameters: SQLiteValue[], incoming?: StoredRow): string {
     if (node.kind === "value") return this.bind(table, name, node.value, parameters);
     if (node.kind === "field") return node.source === "current" ? this.column(table, node.field) : this.bind(table, node.field, incoming![node.field], parameters);
     return `(${this.expression(table, name, node.left, parameters, incoming)} + ${this.expression(table, name, node.right, parameters, incoming)})`;
   }
-  private async update(table: CompiledTable, values: Readonly<Record<string, WriteExpression>>, filters: Predicate[], incoming?: StoredRow) {
+  private updateStatement(table: CompiledTable, values: Readonly<Record<string, WriteExpression>>, filters: Predicate[], incoming?: StoredRow): SQLiteStatement {
     const parameters: SQLiteValue[] = [];
     const assignments = Object.entries(values).map(([name, node]) => `${this.column(table, name)} = ${this.expression(table, name, node, parameters, incoming)}`);
     if (!assignments.length) assignments.push(`${this.column(table, table.primaryKey)} = ${this.column(table, table.primaryKey)}`);
     const where = this.where(table, filters, parameters);
-    return (await this.execute(`UPDATE ${this.physical(table)} SET ${assignments.join(", ")} WHERE ${where} RETURNING ${this.fields(table)}`, parameters)).map(row => this.decode(table, row));
+    return { sql: `UPDATE ${this.physical(table)} SET ${assignments.join(", ")} WHERE ${where}`, parameters };
+  }
+  private async returning(table: CompiledTable, { sql, parameters }: SQLiteStatement, projection?: readonly string[]) {
+    return (await this.execute(`${sql} RETURNING ${this.fields(table, projection)}`, parameters)).map(row => this.decode(table, row, projection));
+  }
+  private async affectedRows({ sql, parameters }: SQLiteStatement) {
+    // The runtime serializes operations on this dedicated SQLite connection.
+    // changes() counts direct changes, excluding cascades and trigger changes.
+    await this.execute(sql, parameters);
+    return (await this.execute("SELECT changes() AS count"))[0]?.count;
   }
   prepareRow(table: CompiledTable, input: StoredRow): StoredRow {
     const row: StoredRow = { ...input };
@@ -247,15 +272,20 @@ export class SQLiteEngine {
     const table = this.table(operation.table as string);
     const filters = (operation.filters ?? []) as Predicate[];
     const projection = operation.projection as string[] | undefined;
-    const envelopes = (rows: StoredRow[]) => rows.map(row => this.envelope(row, projection));
-    if (operation.method === "select") return envelopes(await this.read(table, filters, operation.order as Sort[], operation.limit as number | null));
+    const envelopes = (rows: StoredRow[]) => rows.map(row => this.envelope(row));
+    if (operation.method === "select") return envelopes(await this.read(table, filters, operation.order as Sort[], operation.limit as number | null, operation.offset as number | undefined, projection));
     if (operation.method === "paginate") throw sqliteFailure("unsupported_query", "SQLite pagination is not supported yet; use an explicit key boundary and limit");
     if (operation.method === "aggregate") return this.aggregate(table, operation, filters);
-    if (operation.method === "update") return envelopes(await this.update(table, operation.values as Record<string, WriteExpression>, filters));
-    if (operation.method === "delete") {
-      const parameters: SQLiteValue[] = [];
-      const where = this.where(table, filters, parameters);
-      return envelopes((await this.execute(`DELETE FROM ${this.physical(table)} WHERE ${where} RETURNING ${this.fields(table)}`, parameters)).map(row => this.decode(table, row)));
+    if (operation.method === "update" || operation.method === "delete") {
+      let statement: SQLiteStatement;
+      if (operation.method === "update") statement = this.updateStatement(table, operation.values as Record<string, WriteExpression>, filters);
+      else {
+        const parameters: SQLiteValue[] = [];
+        const where = this.where(table, filters, parameters);
+        statement = { sql: `DELETE FROM ${this.physical(table)} WHERE ${where}`, parameters };
+      }
+      if (operation.countOnly === true) return this.affectedRows(statement);
+      return envelopes(await this.returning(table, statement, projection));
     }
     if (operation.method !== "insert") throw new TypeError("Unknown SQLite operation");
     const bulk = Array.isArray(operation.values);
@@ -267,13 +297,14 @@ export class SQLiteEngine {
       const row = this.prepareRow(table, input);
       if (conflict) {
         const nullsDistinct = conflict.fields.some(name => row[name] === null) && Object.values(table.unique).some(unique => unique.nulls === "distinct" && unique.fields.length === conflict.fields.length && unique.fields.every(name => conflict.fields.includes(name)));
-        const matches = nullsDistinct ? [] : await this.read(table, conflict.fields.map(name => ({ kind: "compare", field: name, operator: row[name] === null ? "is" : "=", operand: { kind: "value", value: row[name] } })));
+        const matches = nullsDistinct ? [] : await this.read(table, conflict.fields.map(name => ({ kind: "compare", field: name, operator: row[name] === null ? "is" : "=", operand: { kind: "value", value: row[name] } })), [], 1, 0, [table.primaryKey]);
         if (matches.length) {
           if (conflict.action.kind === "skip") continue;
           const key = String(matches[0]![table.primaryKey]);
           if (touched.has(key)) throw sqliteFailure("cardinality_violation", "A bulk conflict update cannot update the same row twice");
           touched.add(key);
-          result.push(...await this.update(table, conflict.action.values, [{ kind: "compare", field: table.primaryKey, operator: "=", operand: { kind: "value", value: matches[0]![table.primaryKey] } }], row));
+          const statement = this.updateStatement(table, conflict.action.values, [{ kind: "compare", field: table.primaryKey, operator: "=", operand: { kind: "value", value: matches[0]![table.primaryKey] } }], row);
+          result.push(...await this.returning(table, statement, projection));
           continue;
         }
       }
@@ -282,7 +313,7 @@ export class SQLiteEngine {
       touched.add(String(row[table.primaryKey]));
       result.push(row);
     }
-    return bulk ? envelopes(result) : result.length ? this.envelope(result[0]!, projection) : null;
+    return bulk ? result.map(row => this.envelope(row, projection)) : result.length ? this.envelope(result[0]!, projection) : null;
   }
   private async aggregate(table: CompiledTable, operation: Record<string, unknown>, filters: Predicate[]) {
     const groups = operation.groupBy as string[];

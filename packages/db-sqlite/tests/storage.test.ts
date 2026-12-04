@@ -27,7 +27,7 @@ test("SQLite requires explicit initialization and preserves exact values and fai
     expect(await db.select("notes").aggregate(a => ({ count: a.count(), largest: a.max("count") }))).toEqual({ count: 1, largest: insert.count });
     await expect(db.transaction(async tx => {
       await tx.insert("private", { value: "must roll back" });
-      try { await tx.update("notes", { title: "Changed" }).where({ id }).expectRows(2); } catch {}
+      try { await tx.update("notes", { title: "Changed" }).where({ id }).expectRows(2).affectedRows(); } catch {}
     })).rejects.toMatchObject({ code: "row_expectation_failed" });
     expect(await db.select("private")).toEqual([]);
     expect((await db.select("notes").unique())?.title).toBe("Original");
@@ -64,7 +64,7 @@ test("SQLite enforces references, checks, null uniqueness and atomic bulk upsert
     expect(await db.select("contacts").where({ email: "duplicate" })).toEqual([]);
     await db.insert("children", { owner: owner.id, name: "Child" });
     await expect(Promise.resolve(db.delete("owners").where({ id: owner.id }))).rejects.toThrow();
-    await db.transaction(async tx => { await tx.delete("contacts").where(true); await tx.delete("owners").where(true); });
+    await db.transaction(async tx => { await tx.delete("contacts").where(true); expect(await tx.delete("owners").where(true).affectedRows()).toBe(1); });
     expect(await db.select("children")).toEqual([]);
   } finally { await db.close(); }
 });
@@ -80,6 +80,12 @@ test("SQLite filters preserve null semantics, exact int64 ordering and literal t
     expect((await db.select("items").where("n", "in", [null, 10n])).map(row => row.id)).toEqual([id, otherId]);
     expect((await db.select("items").orderBy("n")).map(row => row.n)).toEqual([-3n, 10n, null]);
     expect((await db.select("items").orderBy("n", "desc")).map(row => row.n)).toEqual([null, 10n, -3n]);
+    expect(await db.select("items", ["title"]).orderBy("n").limit(1, { offset: 1 })).toEqual([{ title: "a%_\\z" }]);
+    expect(await db.select("items", ["n"]).orderBy("n").limit(1, { offset: 4 })).toEqual([]);
+    expect(() => db.select("items").limit(1, { offset: -1 })).toThrow("Query offset");
+    expect(await db.update("items", { title: "changed" }).where("n", "is not", null).expectRows(2).affectedRows()).toBe(2);
+    expect(await db.delete("items").where({ title: "missing" }).expectRows(0).affectedRows()).toBe(0);
+    expect(await db.delete("items").where({ title: "changed" }).affectedRows()).toBe(2);
     await expect(Promise.resolve(db.select("items").where("title", "contains", "a", { caseSensitive: false }))).rejects.toMatchObject({ code: "unsupported_query" });
   } finally { await db.close(); }
 });

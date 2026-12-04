@@ -9,6 +9,7 @@ export interface RowSelection {
   readonly filters: readonly Predicate[];
   readonly order: readonly { readonly field: string; readonly direction: "asc" | "desc" }[];
   readonly limit: number | null;
+  readonly offset: number;
   readonly validate: () => void;
 }
 export const selectionResults = new WeakMap<object, RowSelection>();

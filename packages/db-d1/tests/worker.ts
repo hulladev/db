@@ -18,6 +18,10 @@ export default {
       revision: await db.revision(),
       prices: (await db.select("offers").orderBy("sku")).map(row => String(row.price)),
     });
+    if (path === "/page") {
+      const rows = await db.select("offers", ["price"]).orderBy("sku").limit(1, { offset: 1 });
+      return Response.json(rows.map(row => ({ ...row, price: String(row.price) })));
+    }
     if (path === "/watch") {
       const handle = db.live(q => q.select("offers").orderBy("sku"), { pollIntervalMs: 20 });
       let stop: (() => void) | undefined;
