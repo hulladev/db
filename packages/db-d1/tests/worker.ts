@@ -93,6 +93,7 @@ export default {
       if (path === "/empty-conflict") await db.batch([db.prepare.delete("offers", "alpha")], { requestId: "empty" });
       if (path === "/attach") await db.batch([db.prepare.insert("notes", { offer: "alpha", label: "attached" })]);
       if (path === "/audit") await db.batch([db.prepare.insert("audit", { label: "unrelated" })]);
+      if (path === "/change-price") await db.batch([db.prepare.update("offers", "alpha", { price: 37n })]);
       if (path === "/cascade") await db.batch([db.prepare.delete("offers", "alpha")]);
       if (path === "/seed") await db.batch([db.prepare.insert("offers", a)], { requestId: "seed" });
       if (path === "/conflict") await db.batch([db.prepare.delete("offers", "alpha")], { requestId: "seed" });

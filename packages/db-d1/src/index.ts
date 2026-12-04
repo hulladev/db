@@ -81,16 +81,12 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
   const [meta] = await storage.execute(`SELECT contract FROM ${marker} WHERE id = 1`);
   if (meta?.contract !== engine.contract) throw new DatabaseError({ code: "schema_mismatch", message: "D1 schema differs from the application contract" });
   const markers = "_hulla_d1_table_revisions";
-  type Command = { table: CompiledTable; statement: SQLiteStatement };
+  type Command = { table: CompiledTable; statement: SQLiteStatement; deleting: boolean };
   const commands = new WeakMap<D1Write, Command>();
-  function write<K>(table: CompiledTable, key: K, statement: SQLiteStatement): D1Write<K> {
+  function write<K>(table: CompiledTable, key: K, statement: SQLiteStatement, deleting = false): D1Write<K> {
     const command: D1Write<K> = Object.freeze({ key, [writeBrand]: true as const });
-    commands.set(command, { table, statement });
+    commands.set(command, { table, statement, deleting });
     return command;
-  }
-  const dependents = new Map(engine.tables.map(table => [table.name, new Set<string>()]));
-  for (const table of engine.tables) for (const field of Object.values(table.fields)) {
-    if (typeof field.target === "string" && field.onDelete !== "restrict") dependents.get(field.target)?.add(table.name);
   }
   function encode(table: CompiledTable, name: string, value: unknown) {
     const encoded = table.fields[name]!.encode(value);
@@ -140,7 +136,7 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
         const parameters: SQLiteValue[] = [];
         const primary = table.primaryKey;
         const where = `${engine.column(table, primary)} = ${engine.bind(table, primary, encode(table, primary, key), parameters)}`;
-        return write(table, key, { sql: `DELETE FROM ${engine.physical(table)} WHERE ${where}`, parameters });
+        return write(table, key, { sql: `DELETE FROM ${engine.physical(table)} WHERE ${where}`, parameters }, true);
       },
     },
     batch(writes: readonly D1Write[], options?: { requestId?: string }): MutationHandle<void> {
@@ -149,11 +145,9 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
         const statements = writes.map(command => {
           const prepared = commands.get(command);
           if (!prepared) throw new TypeError("D1 write belongs to another database handle");
-          affected.add(prepared.table.name);
+          engine.markWritten(affected, prepared.table.name, prepared.deleting);
           return prepared.statement;
         });
-        // Cascades (including set-null) can affect selections on other tables.
-        for (const table of affected) for (const dependent of dependents.get(table) ?? []) affected.add(dependent);
         if (statements.length) statements.push({ sql: `UPDATE ${marker} SET revision = revision + 1 WHERE id = 1` });
         const invalidations = statements.length ? [{
           sql: `INSERT INTO ${markers} (name, revision) SELECT keys.value, meta.revision FROM json_each(?) AS keys, ${marker} AS meta WHERE meta.id=1

@@ -74,23 +74,6 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
     return false;
   }
 
-  const deleteDependents = new Map<string, Set<string>>();
-  for (const table of engine.tables) for (const field of Object.values(table.fields)) {
-    if (typeof field.target !== "string" || (field.onDelete !== "cascade" && field.onDelete !== "setNull")) continue;
-    let dependents = deleteDependents.get(field.target);
-    if (!dependents) deleteDependents.set(field.target, dependents = new Set());
-    dependents.add(table.name);
-  }
-  function affectedTables(operation: Record<string, unknown>, tables: Set<string>) {
-    const table = operation.table as string;
-    tables.add(table);
-    if (operation.method !== "delete") return;
-    // Visit transitive dependencies. Cycles are possible in schema references.
-    const visited = new Set([table]);
-    for (const parent of visited) for (const child of deleteDependents.get(parent) ?? []) visited.add(child);
-    for (const child of visited) tables.add(child);
-  }
-
   function transaction<T>(handler: (tx: WriteDatabase<S>) => T | PromiseLike<T>, access: Access): Promise<T> {
     return enqueue(async () => {
       userTransaction = true;
@@ -112,7 +95,7 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
           if (guard(operation)) replicaEpoch ??= storage.epoch;
           const result = await engine.operation(operation);
           validate?.(result);
-          if (isWrite(operation)) affectedTables(operation, writes);
+          if (isWrite(operation)) engine.markWritten(writes, operation.table as string, operation.method === "delete");
           else reads.add(operation.table as string);
           return result;
         }).catch(error => { failed = true; failure = error; throw error; }).finally(() => { pending--; });
@@ -154,7 +137,7 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
     }, write ? "write" : "read");
     if (write && committed) {
       const tables = new Set<string>();
-      affectedTables(operation, tables);
+      engine.markWritten(tables, operation.table as string, operation.method === "delete");
       committed(tables);
     }
     return result;

@@ -19,6 +19,7 @@ type TableLayout = {
   fields: [string, CompiledTable["fields"][string]][];
   selection: string;
   selections: Map<string, string>;
+  deleteActions: Map<string, "cascade" | "setNull">;
 };
 
 const layouts = new WeakMap<SchemaDefinition, {
@@ -30,7 +31,7 @@ function layoutFor(schema: SchemaDefinition) {
   const cached = layouts.get(schema);
   if (cached) return cached;
   const tables = compileSchema(schema);
-  const layout = new Map(tables.map((table, index) => {
+  const layout = new Map<string, TableLayout>(tables.map((table, index) => {
     const fields = Object.entries(table.fields);
     const columns = new Map(fields.map(([name], index) => [name, quote(`c${index}`)]));
     const selections = new Map(fields.map(([name, field]) => {
@@ -38,8 +39,13 @@ function layoutFor(schema: SchemaDefinition) {
       return [name, `${field.scalar === "int64" ? `CAST(${column} AS TEXT)` : column} AS ${quote(name)}`];
     }));
     const selection = [...selections.values()].join(", ");
-    return [table.name, { table, physical: quote(`_hulla_t${index}`), columns, fields, selections, selection }];
+    return [table.name, { table, physical: quote(`_hulla_t${index}`), columns, fields, selections, selection, deleteActions: new Map() }];
   }));
+  for (const table of tables) for (const field of Object.values(table.fields)) {
+    if (typeof field.target !== "string" || (field.onDelete !== "cascade" && field.onDelete !== "setNull")) continue;
+    const actions = layout.get(field.target)!.deleteActions;
+    if (actions.get(table.name) !== "cascade") actions.set(table.name, field.onDelete);
+  }
   const contract = JSON.stringify(schemaDescriptor(schema));
   if (tables.some(table => typeof table.keyGeneration === "object"))
     throw new TypeError("SQLite custom key handlers are not supported; supply explicit keys with keyGeneration: 'none'");
@@ -71,6 +77,18 @@ export class SQLiteEngine {
     const table = this.#layout.get(name)?.table;
     if (!table) throw new TypeError(`Unknown table ${name}`);
     return table;
+  }
+  /** Include indirect writes from deletions. A SET NULL action updates the child without deleting it. */
+  markWritten(tables: Set<string>, name: string, deleting: boolean) {
+    tables.add(name);
+    if (!deleting) return;
+    const deletions = new Set([name]);
+    for (const parent of deletions) {
+      for (const [child, action] of this.#layout.get(parent)!.deleteActions) {
+        tables.add(child);
+        if (action === "cascade") deletions.add(child);
+      }
+    }
   }
   physical(table: CompiledTable) { return this.#layout.get(table.name)!.physical; }
   column(table: CompiledTable, name: string) {

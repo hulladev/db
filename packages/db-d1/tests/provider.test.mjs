@@ -64,6 +64,7 @@ test("D1 mutations commit atomically, deduplicate retries and refresh live queri
     const initial = [await pair.read(), await pair.read()];
     assert.deepEqual(initial.map(event => event.labels), [["attached"], ["attached"]]);
     assert.equal((await call("/audit")).status, 200);
+    assert.equal((await call("/change-price")).status, 200);
     await new Promise(resolve => setTimeout(resolve, 125));
     assert.equal((await call("/cascade")).status, 200);
     const changed = [await pair.read(), await pair.read()];
