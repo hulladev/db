@@ -1,5 +1,17 @@
 # @hulla/db-better-auth
 
+## 0.5.0
+
+### Minor Changes
+
+- bceb30a: Add offset reads and affected-row counts across storage providers. Better Auth uses these operations for pagination and bulk writes. Embedded SQLite updates replica membership incrementally and tracks live query dependencies. PostgreSQL shares live revision checks and initializes pooled connections on demand. On an existing PostgreSQL installation, reapply one configured row or byte quota during maintenance to seed the counters for all affected scopes.
+
+### Patch Changes
+
+- Updated dependencies [2802b09]
+- Updated dependencies [bceb30a]
+  - @hulla/db@0.5.0
+
 ## 0.4.0
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@hulla/db-d1",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "Hulla schemas, queries and atomic writes for Cloudflare D1",
   "exports": {
@@ -21,8 +21,8 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "@hulla/db": "^0.4.0",
-    "@hulla/db-sqlite": "^0.4.0"
+    "@hulla/db": "^0.5.0",
+    "@hulla/db-sqlite": "^0.5.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261202.1",
