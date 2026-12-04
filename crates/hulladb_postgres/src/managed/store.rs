@@ -528,7 +528,12 @@ impl ManagedStore {
             if ticket.is_some() {
                 super::admission::finish_success(&tx, &self.schema, context, request_id).await?;
             }
-            super::operations::enforce_quota(&tx, &self.schema, context.scope, result_bytes).await?;
+            super::operations::enforce_quota(&tx, &self.schema, context.scope, super::operations::QuotaChanges {
+                data: dirty.load(Ordering::Relaxed),
+                outbox: outbox.enqueued()?,
+                receipts: true,
+                result_bytes: Some(result_bytes),
+            }).await?;
             Ok(receipt)
         }.await;
         match result {

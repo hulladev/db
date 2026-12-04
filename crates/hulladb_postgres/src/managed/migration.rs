@@ -214,7 +214,13 @@ impl ManagedStore {
         if expected != plan.changes {
             return Err(Error::SchemaMismatch);
         }
+        let accounting =
+            !expected.is_empty() && super::quota_accounting::installed(&tx, &self.schema).await?;
         let old_tables = array(&current, "tables")?;
+        if accounting {
+            super::quota_accounting::lock_application(&tx, &self.schema, old_tables.len()).await?;
+            super::quota_accounting::clear(&tx, &self.schema).await?;
+        }
         let old_refs = array(&current, "references")?;
         for (index, old) in old_tables.iter().enumerate() {
             let table = &self.schema.contract.tables()[index];
@@ -297,6 +303,10 @@ impl ManagedStore {
                 &[],
             )
             .await?;
+            if accounting {
+                super::quota_accounting::attach(&tx, &self.schema, old_tables.len()).await?;
+                super::quota_accounting::rebuild(&tx, &self.schema).await?;
+            }
             // Backfilled values count against the existing durable scope quotas.
             for row in tx
                 .query(
@@ -305,7 +315,16 @@ impl ManagedStore {
                 )
                 .await?
             {
-                super::operations::enforce_quota(&tx, &self.schema, row.get(0), 0).await?;
+                super::operations::enforce_quota(
+                    &tx,
+                    &self.schema,
+                    row.get(0),
+                    super::operations::QuotaChanges {
+                        data: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
             }
             encoded = plan.target.to_string();
             tx.execute(

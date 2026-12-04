@@ -67,6 +67,10 @@ impl<'a> EnqueueContext<'a> {
             budget: Mutex::new((0, 0)),
         }
     }
+
+    pub fn enqueued(&self) -> Result<bool, Error> {
+        Ok(self.budget.lock().map_err(|_| Error::CorruptData)?.0 > 0)
+    }
 }
 
 impl<I: Send + Sync + 'static> WriteDb<'_, I> {

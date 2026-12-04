@@ -68,7 +68,16 @@ impl ManagedStore {
             read.read_usage()?;
             if result.1 && dirty.load(Ordering::Relaxed) {
                 super::store::advance_revision(&tx, &self.schema, scope).await?;
-                super::operations::enforce_quota(&tx, &self.schema, scope, 0).await?;
+                super::operations::enforce_quota(
+                    &tx,
+                    &self.schema,
+                    scope,
+                    super::operations::QuotaChanges {
+                        data: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
             }
             Ok(result)
         }

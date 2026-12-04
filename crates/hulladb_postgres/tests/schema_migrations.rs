@@ -169,6 +169,15 @@ async fn additive_upgrade_preserves_rows_ids_receipts_outbox_and_reference_versi
         .mutate(&registry, &context, request, "insert", Json::Null)
         .await
         .unwrap();
+    old.set_scope_quota(
+        context.scope,
+        ScopeQuota {
+            max_data_bytes: Some(i64::MAX),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let head = old.managed_head(&context).await.unwrap();
     let mut new = ManagedStore::connect(&url(), layout(&namespace, expanded()))
         .await
@@ -235,6 +244,16 @@ async fn additive_upgrade_preserves_rows_ids_receipts_outbox_and_reference_versi
         .unwrap();
     assert_eq!(row.values["parent"], Value::Null);
     assert_eq!(row.version, version + 1);
+    let scanned = new.scope_usage(context.scope).await.unwrap();
+    let tracked = client
+        .query_one(
+            &format!("SELECT rows,data_bytes FROM \"{namespace}\".quota_usage WHERE scope=$1"),
+            &[&context.scope],
+        )
+        .await
+        .unwrap();
+    assert_eq!(tracked.get::<_, i64>(0), scanned.rows);
+    assert_eq!(tracked.get::<_, i64>(1), scanned.data_bytes);
     assert!(new.plan_migration().await.unwrap().changes().is_empty());
     let current = new.plan_migration().await.unwrap();
     new.apply_migration(&current).await.unwrap();
