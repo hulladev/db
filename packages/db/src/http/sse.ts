@@ -32,16 +32,28 @@ export async function* sseEvents(body: ReadableStream<Uint8Array>, maxBytes: num
         if (line || data.length) throw new TypeError("Truncated SSE frame");
         return;
       }
-      for (const character of decoder.decode(chunk.value, { stream: true })) {
-        if (pendingCR && character === "\n") { pendingCR = false; continue; }
-        pendingCR = character === "\r";
-        bytes += new TextEncoder().encode(character).length;
-        if (bytes > maxBytes) throw new TypeError("SSE frame exceeds budget");
-        if (character === "\n" || character === "\r") {
-          const frame = consume(line); line = "";
-          if (frame) yield frame;
-        } else { line += character; }
+      const input = chunk.value;
+      let start = 0;
+      for (let i = 0; i < input.length; i++) {
+        const byte = input[i];
+        if (pendingCR && byte === 10) {
+          pendingCR = false;
+          start = i + 1;
+          continue;
+        }
+        pendingCR = false;
+        if (++bytes > maxBytes) throw new TypeError("SSE frame exceeds budget");
+        if (byte !== 10 && byte !== 13) continue;
+        // Include the delimiter in the decoder input so malformed UTF-8 at a
+        // line boundary fails here, even when the previous chunk ended mid-scalar.
+        line += decoder.decode(input.subarray(start, i + 1), { stream: true }).slice(0, -1);
+        const frame = consume(line);
+        line = "";
+        start = i + 1;
+        pendingCR = byte === 13;
+        if (frame) yield frame;
       }
+      if (start < input.length) line += decoder.decode(input.subarray(start), { stream: true });
     }
   } finally { signal?.removeEventListener("abort", cancel); cancel(); reader.releaseLock(); }
 }

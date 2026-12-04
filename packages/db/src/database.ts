@@ -57,7 +57,7 @@ export interface Where<R, Result, T extends string = string, B = R> {
 export interface SelectQuery<R, T extends string = string, O = R, B = R>
   extends DatabaseOperation<O[]>, Where<R, SelectQuery<R, T, O, B>, T, B> {
   orderBy(field: Field<R, T, B>, direction?: "asc" | "desc"): SelectQuery<R, T, O, B>;
-  limit(count: number): DatabaseOperation<O[]>;
+  limit(count: number, options?: { readonly offset?: number }): DatabaseOperation<O[]>;
   unique(): DatabaseOperation<O | null>;
   paginate(options: PageOptions): DatabaseOperation<Page<O>>;
   aggregate<A extends AggregateSelection>(select: (aggregates: Aggregates<R, T, B>) => A): DatabaseOperation<AggregateResult<A>>;
@@ -67,6 +67,7 @@ export interface WriteQuery<R, T extends string = string, O = R, B = R>
   extends DatabaseOperation<O[]>, Where<R, WriteQuery<R, T, O, B>, T, B> {
   returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): WriteQuery<R, T, Projected<R, P>, B>;
   expectRows(expectation: RowExpectation): WriteQuery<R, T, O, B>;
+  affectedRows(): DatabaseOperation<number>;
 }
 export interface PendingWrite<R, T extends string = string, O = R, B = R>
   extends Where<R, WriteQuery<R, T, O, B>, T, B> {
@@ -146,6 +147,12 @@ export function transactionDatabase<S extends SchemaDefinition>(
   function filter(name: string, args: readonly unknown[]): Predicate[] {
     return predicateParser(name, table(name).fields)(args);
   }
+  async function affectedRows(operation: Record<string, unknown>, check?: (result: unknown) => void): Promise<number> {
+    return await request({ ...operation, countOnly: true }, result => {
+      if (typeof result !== "number" || !Number.isSafeInteger(result) || result < 0) throw new TypeError("Invalid database affected row count");
+      check?.(result);
+    }) as number;
+  }
   const read: ReadDatabase<S> = {
     select(input: TableInput<S, Tables<S>>, inputProjection?: unknown) {
       const binding = typeof input === "object" ? tableBindings.get(input) : undefined;
@@ -155,8 +162,8 @@ export function transactionDatabase<S extends SchemaDefinition>(
       const selected = inputProjection === undefined ? binding?.columns : projection(name, inputProjection);
       if (binding && selected?.some(column => !binding.columns.includes(column))) throw new TypeError("Selection exceeds the bound table projection");
       const projected = selected ? { projection: selected } : {};
-      return selection(args => filter(name, args), async (filters, limit, unique, order) => {
-        const result = rows(name, await request({ method: "select", table: name, filters, limit, order, ...projected }), selected);
+      return selection(args => filter(name, args), async (filters, limit, unique, order, offset = 0) => {
+        const result = rows(name, await request({ method: "select", table: name, filters, limit, order, ...projected, ...(offset ? { offset } : {}) }), selected);
         if (unique) {
           if (result.length > 1) throw new DatabaseError({ code: "not_unique", message: "Expected at most one matching row" });
           return result[0] ?? null;
@@ -170,7 +177,7 @@ export function transactionDatabase<S extends SchemaDefinition>(
           return columns.map(column => table(name).fields[column]!.encode((row as Record<string, unknown>)[column]));
         }), (_key, value: unknown) => typeof value === "bigint" ? { int64: value.toString() } : value);
         const original = signature();
-        selectionResults.set(result, Object.freeze({ schema, table: name, columns, filters: Object.freeze([...filters]), order: Object.freeze([...order]), limit,
+        selectionResults.set(result, Object.freeze({ schema, table: name, columns, filters: Object.freeze([...filters]), order: Object.freeze([...order]), limit, offset,
           validate() { if (signature() !== original) throw new TypeError("Replica query modified its selected rows"); },
         }));
         return result;
@@ -218,13 +225,15 @@ export function transactionDatabase<S extends SchemaDefinition>(
       const name = resolveTable(input);
       const values = writeCompiler(table(name)).update(patch);
       return write(args => filter(name, args), input => projection(name, input), rowExpectation, async (filters, selected, check) => rows(name,
-        await request({ method: "update", table: name, filters, values, ...(selected ? { projection: selected } : {}) }, check), selected));
+        await request({ method: "update", table: name, filters, values, ...(selected ? { projection: selected } : {}) }, check), selected),
+        (filters, check) => affectedRows({ method: "update", table: name, filters, values }, check));
     },
     delete(input: Tables<S> | TableReference<S, Tables<S>>) {
       const name = resolveTable(input);
       table(name);
       return write(args => filter(name, args), input => projection(name, input), rowExpectation, async (filters, selected, check) => rows(name,
-        await request({ method: "delete", table: name, filters, ...(selected ? { projection: selected } : {}) }, check), selected));
+        await request({ method: "delete", table: name, filters, ...(selected ? { projection: selected } : {}) }, check), selected),
+        (filters, check) => affectedRows({ method: "delete", table: name, filters }, check));
     },
   }) as unknown as WriteDatabase<S>;
 

@@ -67,7 +67,7 @@ cdc-bench-compare:
 	python3 scripts/bench.py compare --suite cdc
 
 server-test:
-	cargo test -p hulladb_server --test managed_host --locked -- --ignored --test-threads=1
+	cargo test -p hulladb_server --test managed_host --locked -- --ignored --skip application_workloads:: --test-threads=1
 
 sdk-check:
 	cd packages/db && bun run check
@@ -146,7 +146,14 @@ ci-postgres:
 	cargo test -p hulladb_postgres --features typescript --test managed_functions --test schema_constraints --test schema_migrations --test production_operations --test outbox --locked -- --include-ignored --skip database_tls_authenticates_when_channel_binding_is_required
 	cargo test -p hulladb --test admin --locked -- --ignored
 	cargo test -p hulladb_server --features typescript --test direct_bridge --locked -- --ignored --skip studio_managed_operations
-	cargo test -p hulladb_server --features typescript --test managed_host --locked -- --ignored --test-threads=1
+	cargo test -p hulladb_server --features typescript --test managed_host --locked -- --ignored --skip application_workloads:: --test-threads=1
 
 backup-test:
 	HULLADB_OPERATIONS_TEST_URL="$${HULLADB_OPERATIONS_TEST_URL:?Set a privileged disposable PostgreSQL operations test URL}" python3 -m unittest scripts.tests.test_backup -v
+
+.PHONY: application-bench
+
+application-bench:
+	@test -n "$${HULLADB_TEST_URL}" || (echo 'Set HULLADB_TEST_URL to a disposable PostgreSQL database' >&2; exit 1)
+	bun --conditions=hulladb-source packages/db-sqlite/benchmarks/application.ts
+	cargo test --release -p hulladb_server --test managed_host --locked application_workloads:: -- --ignored --nocapture --test-threads=1

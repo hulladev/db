@@ -62,7 +62,7 @@ export function hullaAdapter<S extends SchemaDefinition>(db: Database<S>): Adapt
         // rollback. Better Auth's application transaction callbacks run once.
         : db.transaction(tx => callback(tx as unknown as Store), { retries: 3 });
       const first = async (tx: Store, model: string, where: Conditions) =>
-        (await tx.select(model).where(filter(where)).limit(1))[0] ?? null;
+        (await tx.select(model, ["id"]).where(filter(where)).limit(1))[0] ?? null;
 
       return createAdapterFactory({
         config: {
@@ -85,9 +85,7 @@ export function hullaAdapter<S extends SchemaDefinition>(db: Database<S>): Adapt
             const projection = select?.length ? select.map(field => getFieldName({ model: modelKey ?? model, field })) : undefined;
             let query = database.select(model, projection).where(filter(where));
             if (sortBy) query = query.orderBy(getFieldName({ model: modelKey ?? model, field: sortBy.field }), sortBy.direction);
-            // Core exposes cursor pagination. Better Auth requires offset; read a
-            // bounded ordered prefix under the normal database execution limits.
-            return (await query.limit(offset + limit)).slice(offset) as T[];
+            return await query.limit(limit, { offset }) as T[];
           },
           async update<T>({ model, where, update }: Parameters<CustomAdapter["update"]>[0]) {
             return atomic(async tx => {
@@ -97,15 +95,15 @@ export function hullaAdapter<S extends SchemaDefinition>(db: Database<S>): Adapt
             });
           },
           async updateMany({ model, where, update }) {
-            return atomic(async tx => (await tx.update(model, update).where(filter(where))).length);
+            return atomic(async tx => await tx.update(model, update).where(filter(where)).affectedRows());
           },
           async delete({ model, where }) {
             await atomic(async tx => {
               const row = await first(tx, model, where);
-              if (row) await tx.delete(model).where({ id: row.id });
+              if (row) await tx.delete(model).where({ id: row.id }).affectedRows();
             });
           },
-          async deleteMany({ model, where }) { return atomic(async tx => (await tx.delete(model).where(filter(where))).length); },
+          async deleteMany({ model, where }) { return atomic(async tx => await tx.delete(model).where(filter(where)).affectedRows()); },
           async consumeOne<T>({ model, where }: Parameters<NonNullable<CustomAdapter["consumeOne"]>>[0]) {
             return atomic(async tx => {
               const row = await first(tx, model, where);

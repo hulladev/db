@@ -82,6 +82,7 @@ Package settings to configure:
 - `@hulla/db-better-auth`
 - `@hulla/db`
 - `@hulla/db-cli`
+- `@hulla/db-d1`
 - `@hulla/db-postgres`
 - `@hulla/db-postgres-darwin-arm64`
 - `@hulla/db-postgres-linux-x64`
@@ -91,6 +92,10 @@ Package settings to configure:
 - `@hulla/db-studio`
 - `@hulla/db-svelte`
 - `@hulla/db-vue`
+
+### First publication of the D1 provider
+
+For the coordinated 0.5.0 release, download the **npm-release** artifact from the release run for the reviewed version commit. Locate the entry for `@hulla/db-d1` in its `manifest.json` and verify the archive's version and SHA-512 integrity against that entry. A maintainer with npm access to the `@hulla` scope publishes that exact tarball with `npm publish ./<archive-from-manifest> --access public`. Configure the D1 package's trusted publisher using the repository, workflow and environment above, then rerun the stopped publish job. The job checks the published digest before continuing with the rest of the family.
 
 ## Retry and diagnosis
 

@@ -23,10 +23,11 @@ The snapshot includes:
 | `request_duration_us` | Cumulative time through response headers, including cancelled requests; excludes SSE body lifetime. Use deltas for an average, not a latency percentile. |
 | `successful_responses`, `client_error_responses`, `server_error_responses` | HTTP status classes; successful SSE admission counts once. |
 | `capacity_responses`, `operation_deadlines`, `unknown_outcomes`, `expired_receipts` | HTTP capacity responses, host request/stream refresh deadlines, HTTP unknown-outcome responses and HTTP expired-result responses. Readiness probes are excluded. |
-| `admission_cleanup_failures` | Failed or timed-out cleanup batches; the next scheduled batch retries. |
+| `admission_cleanup_passes`, `admission_cleanup_failures` | Bounded admission cleanup batches started and failed or timed-out cleanup runs. |
 | `active_requests`, `active_subscriptions`, `subscription_groups` | Admitted request permits, live stream-body permits and shared query groups. A terminal stream retains its permit until its body is dropped. |
 | `database_in_use`, `database_waiters`, `database_reconnects` | Pool leases, callers awaiting a slot and reconnect attempts after an unusable connection. Cancellation releases waiter accounting. |
-| `subscription_refreshes`, `coalesced_refreshes`, `unchanged_refreshes` | Database refresh attempts, reuse of a group snapshot before its next poll, and refreshes returning the same snapshot. Refreshes include authorization/cache checks, not necessarily handler execution. |
+| `subscription_head_checks` | Database revision checks shared across active query groups in a scope. |
+| `subscription_refreshes`, `coalesced_refreshes`, `unchanged_refreshes` | Database refresh attempts, reuse of a group snapshot after a shared revision check, and refreshes returning the same snapshot. Refreshes include authorization/cache checks, not necessarily handler execution. |
 | `snapshots_delivered`, `snapshot_bytes`, `stream_failures` | Snapshot events emitted to polled bodies, their encoded JSON bytes, and terminal SSE error events. These do not prove client persistence or receipt visibility. |
 
 Counters reset on process restart and saturate at `u64::MAX`. Individual reads

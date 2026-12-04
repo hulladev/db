@@ -24,6 +24,7 @@ mod operations;
 mod outbox;
 mod pagination;
 mod query_round;
+mod quota_accounting;
 mod storage;
 pub use migration::{MigrationPlan, SchemaChange};
 mod store;

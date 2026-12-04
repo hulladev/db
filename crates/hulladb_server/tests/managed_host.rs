@@ -737,16 +737,27 @@ async fn shared_subscriptions_coalesce_refreshes_preserve_identity_and_recheck_e
         6,
         "scope, principal, claims and arguments must partition shared work"
     );
+    let mut bob_events = managed_watch(&router, "bob", source, json!({})).await;
+    assert_eq!(
+        bob_events.snapshot().await["round"]["results"][0]["result"]["identity"],
+        "bob"
+    );
     let before_policy = policy_calls.load(Ordering::SeqCst);
-    // Drive two idle consumers through several query and credential ticks.
-    let (idle_a, idle_b) = tokio::join!(
+    let before_heads = host.stats().subscription_head_checks;
+    // Drive two authorization-isolated groups in the same scope through
+    // several idle recovery ticks. They should share the database head reads.
+    let (idle_a, idle_b, idle_bob) = tokio::join!(
         tokio::time::timeout(Duration::from_millis(350), first.next()),
         tokio::time::timeout(Duration::from_millis(350), second.next()),
+        tokio::time::timeout(Duration::from_millis(350), bob_events.next()),
     );
-    assert!(idle_a.is_err() && idle_b.is_err());
+    assert!(idle_a.is_err() && idle_b.is_err() && idle_bob.is_err());
+    let head_checks = host.stats().subscription_head_checks - before_heads;
+    assert!((1..=3).contains(&head_checks), "head checks: {head_checks}");
+    drop(bob_events);
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        6,
+        7,
         "unchanged heads do not retry handlers"
     );
     let refreshes = policy_calls.load(Ordering::SeqCst) - before_policy;
@@ -1495,6 +1506,19 @@ async fn ticket_http_flow_preserves_terminal_outcomes_across_renewal_and_ack() {
     registry
         .mutation("fail", Create { fail: true }, Policy)
         .unwrap();
+    let options = Options {
+        budgets: HostOptions {
+            database_connections: 3,
+            operation_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(20),
+            credential_check_interval: Duration::from_secs(1),
+            max_inflight_requests: 8,
+            max_subscriptions: 2,
+            max_body_bytes: 65536,
+        },
+        cors_origins: vec![],
+        principal_quotas: None,
+    };
     let host = ManagedHost::connect(
         &url(),
         schema.clone(),
@@ -1503,19 +1527,7 @@ async fn ticket_http_flow_preserves_terminal_outcomes_across_renewal_and_ack() {
             "alice".into(),
             context.clone(),
         )])))),
-        Options {
-            budgets: HostOptions {
-                database_connections: 3,
-                operation_timeout: Duration::from_secs(5),
-                poll_interval: Duration::from_millis(20),
-                credential_check_interval: Duration::from_secs(1),
-                max_inflight_requests: 8,
-                max_subscriptions: 2,
-                max_body_bytes: 65536,
-            },
-            cors_origins: vec![],
-            principal_quotas: None,
-        },
+        options.clone(),
     )
     .await
     .unwrap();
@@ -1635,9 +1647,19 @@ async fn ticket_http_flow_preserves_terminal_outcomes_across_renewal_and_ack() {
         sizes.get::<_, i32>(1),
         sizes.get::<_, i32>(2)
     );
-    // Force retention boundaries, then let the real host worker retire/purge.
+    // A recovering host discovers deadlines set by another process, then wakes
+    // again when the still-retained admission becomes eligible for purge.
     db.execute(&format!("UPDATE \"{}\".tickets SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", schema.namespace()), &[&ticket.parse::<Uuid>().unwrap()]).await.unwrap();
-    db.execute(&format!("UPDATE \"{}\".admissions SET purge_after=clock_timestamp()-interval '1 second',result_until=clock_timestamp()-interval '1 second' WHERE request_id=$1", schema.namespace()), &[&success_id]).await.unwrap();
+    db.execute(&format!("UPDATE \"{}\".admissions SET purge_after=clock_timestamp()+interval '1 second',result_until=clock_timestamp()-interval '1 second' WHERE request_id=$1", schema.namespace()), &[&success_id]).await.unwrap();
+    let recovering = ManagedHost::connect(
+        &url(),
+        schema.clone(),
+        Registry::new(),
+        Arc::new(Credentials(Mutex::new(HashMap::new()))),
+        options,
+    )
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let count: i64 = db
@@ -1669,9 +1691,13 @@ async fn ticket_http_flow_preserves_terminal_outcomes_across_renewal_and_ack() {
         "ticket_expired"
     );
     assert_eq!(store.scope_usage(context.scope).await.unwrap().rows, 1);
+    recovering.stop();
     host.stop();
     db.batch_execute(&format!("DROP SCHEMA \"{}\" CASCADE", schema.namespace()))
         .await
         .unwrap();
     connection.abort();
 }
+
+#[path = "workloads/application.rs"]
+mod application_workloads;

@@ -14,6 +14,6 @@ export function createSQLiteAdapter<C extends SQLiteConnection>(
 ): SQLiteFactory<C> {
   return sqliteFactory<C>(async (schema, settings, initialize) => {
     const options = await resolve(settings);
-    return openSQLiteDatabase(schema, await options.open(), options, initialize);
+    return openSQLiteDatabase(schema, await options.open(), options, initialize, settings.filename === ":memory:");
   }, isDriverLockError);
 }

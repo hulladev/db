@@ -18,7 +18,7 @@ use axum::{
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedSemaphorePermit, watch},
     time::{Instant, Interval, MissedTickBehavior, sleep_until, timeout},
@@ -443,7 +443,9 @@ async fn session<I: Clone + Send + Sync + 'static>(
 ) -> Result<Json<Value>, Failure> {
     let mut store = state.pool.get().await?;
     let (source, revision) = store.managed_head(&identity.context).await?;
+    let issued = Instant::now();
     let ticket = store.issue_ticket(&identity.context).await?;
+    state.schedule_cleanup(issued + Duration::from_millis(ticket.expires_in_ms));
     bounded(
         json!({"source": source, "scope": revision.scope, "principal": identity.context.principal, "authorization_scope": identity.context.authorization_scope, "revision": revision.sequence.to_string(), "ticket": {"id": ticket.id, "expires_in_ms": ticket.expires_in_ms, "renew_after_ms": ticket.renew_after_ms}}),
         &state,
@@ -472,16 +474,26 @@ async fn query<I: Clone + Send + Sync + 'static>(
     }
     bounded(snapshot_json(&snapshot), &state, false)
 }
+struct ScheduleCleanup<'a, I>(&'a HostState<I>, Duration);
+impl<I> Drop for ScheduleCleanup<'_, I> {
+    fn drop(&mut self) {
+        self.0.schedule_cleanup(Instant::now() + self.1);
+    }
+}
+
 async fn mutate<I: Clone + Send + Sync + 'static>(
     State(state): State<Arc<HostState<I>>>,
     Extension(identity): Extension<Identity<I>>,
     body: Result<Json<Mutation>, JsonRejection>,
 ) -> Result<Json<Value>, Failure> {
     let Json(operation) = body.map_err(|_| Failure::invalid())?;
-    let receipt = state
-        .pool
-        .get()
-        .await?
+    let mut store = state.pool.get().await?;
+    // The durable work window starts at admission. Keep a scheduled pass on
+    // both sides of execution so a cancelled response still gets cleaned.
+    let admission_window = Duration::from_secs(15);
+    state.schedule_cleanup(Instant::now() + admission_window);
+    let _cleanup = ScheduleCleanup(&state, admission_window);
+    let receipt = store
         .mutate_with_ticket(
             &state.registry,
             &identity.context,
@@ -492,6 +504,7 @@ async fn mutate<I: Clone + Send + Sync + 'static>(
             operation.input,
         )
         .await?;
+    state.scope_signals.committed(identity.context.scope);
     bounded(receipt_json(&receipt), &state, true)
 }
 async fn receipt<I: Clone + Send + Sync + 'static>(
@@ -575,6 +588,8 @@ struct Stream<I> {
     previous: Option<Arc<Value>>,
     group: Arc<super::subscriptions::Group<I>>,
     next_poll: Instant,
+    scope_signal: Arc<super::subscriptions::ScopeSignal>,
+    changes: watch::Receiver<u64>,
     credentials: Interval,
     stopped: watch::Receiver<bool>,
     terminal: bool,
@@ -618,10 +633,13 @@ async fn subscribe<I: Clone + Send + Sync + 'static>(
         operation.expected_source,
         &operation.captured(),
     );
+    let scope_signal = state.scope_signals.acquire(identity.context.scope);
+    let changes = scope_signal.subscribe();
     let (initial, next_poll) = group
         .refresh(
             &state,
             &identity.context,
+            &scope_signal,
             operation.expected_source,
             &operation.captured(),
             true,
@@ -659,6 +677,8 @@ async fn subscribe<I: Clone + Send + Sync + 'static>(
         previous: None,
         group,
         next_poll,
+        scope_signal,
+        changes,
         credentials,
         terminal: false,
         _permit: permit,
@@ -671,14 +691,19 @@ async fn subscribe<I: Clone + Send + Sync + 'static>(
             }
             let initial = stream.initial.take();
             let refresh = if initial.is_some() {
-                Instant::now() >= stream.next_poll
+                stream.changes.has_changed().unwrap_or_default()
+                    || Instant::now() >= stream.next_poll
             } else {
                 tokio::select! {
                     _ = stream.stopped.changed() => return None,
                     _ = sleep_until(stream.next_poll) => true,
+                    _ = stream.changes.changed() => true,
                     _ = stream.credentials.tick() => false,
                 }
             };
+            if refresh {
+                stream.changes.borrow_and_update();
+            }
             let state = &stream.state;
             let result = match timeout(state.options.budgets.operation_timeout, async {
                 let current = state
@@ -697,6 +722,7 @@ async fn subscribe<I: Clone + Send + Sync + 'static>(
                         .refresh(
                             state,
                             &current,
+                            &stream.scope_signal,
                             stream.operation.expected_source,
                             &stream.operation.captured(),
                             false,

@@ -7,7 +7,7 @@ export function scalarDescriptor(scalar: Scalar, value: unknown): unknown {
 }
 
 /** Exact logical contract used by the native installation/worker equality guard. */
-export function schemaDescriptor(schema: SchemaDefinition): unknown {
+export function schemaDescriptor(schema: SchemaDefinition) {
   const tables = compileSchema(schema);
   return {
     uuid_default: schema.defaultUuidGeneration === "v4" ? "V4" : "V7",

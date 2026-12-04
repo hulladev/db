@@ -20,9 +20,10 @@ export function scopeDatabase<D extends object>(database: D, owner: DatabaseIden
       return Reflect.apply(method, database, [input, ...args]);
     };
   }
-  if (typeof methods.transaction === "function") {
-    const transaction = methods.transaction;
-    scoped.transaction = (handler: (tx: object) => unknown, ...options: unknown[]) =>
+  for (const name of ["transaction", "readTransaction"]) {
+    const transaction = methods[name];
+    if (typeof transaction !== "function") continue;
+    scoped[name] = (handler: (tx: object) => unknown, ...options: unknown[]) =>
       Reflect.apply(transaction, database, [(tx: object) => handler(scopeDatabase(tx, owner)), ...options]);
   }
   if (typeof methods.close === "function") {

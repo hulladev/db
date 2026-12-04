@@ -37,7 +37,7 @@ const execute = (globalThis as unknown as { __hullaExecute: (value: unknown) => 
 const inputShape: ValueShape = { kind: "object", fields: { title: { optional: false, shape: { kind: "string" } } } };
 const resultShape: ValueShape = { kind: "object", fields: { label: { optional: false, shape: { kind: "string" } } } };
 function invocation(name: string, result_shape: ValueShape = { kind: "string" }) {
-  return { schema: schemaDescriptor(schema), name, kind: "mutation", identity: "alice", input_shape: { kind: "undefined" }, input: null, result_shape };
+  return { schema: schemaDescriptor(schema) as unknown, name, kind: "mutation", identity: "alice", input_shape: { kind: "undefined" }, input: null, result_shape };
 }
 
 test("browser and native callbacks use the same lossless and unambiguous wire contracts", () => {

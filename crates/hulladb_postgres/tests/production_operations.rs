@@ -152,6 +152,122 @@ async fn quotas_roll_back_rows_revision_and_receipt_but_allow_duplicate_recovery
 }
 #[tokio::test]
 #[ignore = "requires PostgreSQL; run make production-test"]
+async fn quota_counters_seed_existing_usage_and_match_stored_tuple_bytes() {
+    let (mut store, registry, context) = fixture().await;
+    let (client, connection) = tokio_postgres::connect(&url(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let connection = tokio::spawn(connection);
+    let namespace = store.schema().namespace().to_owned();
+    let initial = Json::String(
+        (0..400)
+            .map(|_| Uuid::now_v7().simple().to_string())
+            .collect(),
+    );
+    // Simulate a scope with rows and a quota configured before this upgrade.
+    store
+        .mutate(&registry, &context, Uuid::now_v7(), "insert", initial)
+        .await
+        .unwrap();
+    client
+        .execute(
+            &format!("INSERT INTO \"{namespace}\".quotas (scope,max_rows) VALUES ($1,1)"),
+            &[&context.scope],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .mutate(
+                &registry,
+                &context,
+                Uuid::now_v7(),
+                "insert",
+                json!("rejected before upgrade")
+            )
+            .await,
+        Err(Error::QuotaExceeded)
+    ));
+    store
+        .set_scope_quota(
+            context.scope,
+            ScopeQuota {
+                max_rows: Some(1),
+                max_data_bytes: Some(i64::MAX),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let assert_accounted = |usage: hulladb_postgres::managed::Usage| {
+        let client = &client;
+        let namespace = &namespace;
+        async move {
+            let row = client
+                .query_one(
+                    &format!(
+                        "SELECT rows,data_bytes FROM \"{namespace}\".quota_usage WHERE scope=$1"
+                    ),
+                    &[&context.scope],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, i64>(0), usage.rows);
+            assert_eq!(row.get::<_, i64>(1), usage.data_bytes);
+        }
+    };
+    assert_accounted(store.scope_usage(context.scope).await.unwrap()).await;
+
+    let text = store.schema().contract().tables()[0]
+        .fields()
+        .iter()
+        .position(|f| f.name == "text")
+        .unwrap();
+    client
+        .execute(
+            &format!("UPDATE \"{namespace}\".t0 SET f{text}='short'"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_accounted(store.scope_usage(context.scope).await.unwrap()).await;
+    assert!(matches!(
+        store
+            .mutate(
+                &registry,
+                &context,
+                Uuid::now_v7(),
+                "insert",
+                json!("rolled back")
+            )
+            .await,
+        Err(Error::QuotaExceeded)
+    ));
+    assert_accounted(store.scope_usage(context.scope).await.unwrap()).await;
+
+    client
+        .batch_execute(&format!("TRUNCATE \"{namespace}\".t0"))
+        .await
+        .unwrap();
+    assert_accounted(store.scope_usage(context.scope).await.unwrap()).await;
+    store
+        .mutate(
+            &registry,
+            &context,
+            Uuid::now_v7(),
+            "insert",
+            json!("space released"),
+        )
+        .await
+        .unwrap();
+    assert_accounted(store.scope_usage(context.scope).await.unwrap()).await;
+    cleanup(&store).await;
+    connection.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run make production-test"]
 async fn result_data_and_receipt_byte_limits_fail_before_commit() {
     let (mut store, registry, context) = fixture().await;
     for quota in [
@@ -194,11 +310,36 @@ async fn role_provisioning_separates_runtime_worker_operator_and_backup_privileg
         backup: format!("bak_{suffix}"),
     };
     store.provision_roles(&roles).await.unwrap();
-    store.provision_roles(&roles).await.unwrap();
+    store
+        .set_scope_quota(
+            context.scope,
+            ScopeQuota {
+                max_rows: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let (client, connection) = tokio_postgres::connect(&url(), tokio_postgres::NoTls)
         .await
         .unwrap();
     let connection = tokio::spawn(connection);
+    // Restoring an archive without ACLs restores PostgreSQL's default PUBLIC EXECUTE.
+    let function = format!("\"{}\".account_quota_usage()", store.schema().namespace());
+    client
+        .batch_execute(&format!("GRANT EXECUTE ON FUNCTION {function} TO PUBLIC"))
+        .await
+        .unwrap();
+    store.provision_roles(&roles).await.unwrap();
+    let can_execute: bool = client
+        .query_one(
+            "SELECT has_function_privilege($1::text, $2::text, 'EXECUTE')",
+            &[&roles.runtime, &function],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!can_execute);
     let login = format!("login_{suffix}");
     let password = Uuid::now_v7().simple().to_string();
     client.batch_execute(&format!("CREATE ROLE \"{login}\" LOGIN PASSWORD '{password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")).await.unwrap();
@@ -234,6 +375,7 @@ async fn role_provisioning_separates_runtime_worker_operator_and_backup_privileg
     let raw_connection = tokio::spawn(raw_connection);
     let namespace = store.schema().namespace().to_owned();
     for sql in [
+        format!("UPDATE \"{namespace}\".quota_usage SET rows=0"),
         format!("TRUNCATE \"{namespace}\".t0"),
         format!("UPDATE \"{namespace}\".metadata SET source=gen_random_uuid()"),
         format!("UPDATE \"{namespace}\".receipts SET authorization_scope=gen_random_uuid()"),

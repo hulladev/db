@@ -182,6 +182,25 @@ impl<'a> ReadDb<'a> {
         order: &[super::Order],
         projection: Option<&[String]>,
     ) -> Result<Vec<Row>, Error> {
+        self.select_where_offset(table, filters, limit, order, projection, 0)
+            .await
+    }
+
+    /// Apply a deterministic offset in SQL before decoding or charging fetched rows.
+    pub async fn select_where_offset(
+        &self,
+        table: &str,
+        filters: &[super::Predicate],
+        limit: Option<i64>,
+        order: &[super::Order],
+        projection: Option<&[String]>,
+        offset: i64,
+    ) -> Result<Vec<Row>, Error> {
+        if !(0..=9_007_199_254_740_991).contains(&offset) {
+            return Err(Error::InvalidInput(
+                "query offset must be a nonnegative safe integer".into(),
+            ));
+        }
         if limit.is_some_and(|value| !(1..=9_007_199_254_740_991).contains(&value)) {
             return Err(Error::InvalidInput(
                 "query limit must be a positive safe integer".into(),
@@ -201,6 +220,10 @@ impl<'a> ReadDb<'a> {
         if let Some(limit) = limit {
             parameters.push(Box::new(limit));
             sql.push_str(&format!(" LIMIT ${}", parameters.len()));
+        }
+        if offset != 0 {
+            parameters.push(Box::new(offset));
+            sql.push_str(&format!(" OFFSET ${}", parameters.len()));
         }
         self.reads
             .lock()
@@ -281,6 +304,12 @@ pub struct InsertConflict {
 pub enum InsertConflictAction {
     Skip,
     Update { values: super::WriteValues },
+}
+
+struct PredicateWrite<'a> {
+    contract: &'a TableContract,
+    sql: String,
+    parameters: Vec<Box<dyn ToSql + Sync + Send>>,
 }
 
 pub struct WriteDb<'a, I> {
@@ -550,40 +579,8 @@ impl<'a, I: Send + Sync + 'static> WriteDb<'a, I> {
         values: super::WriteValues,
         projection: Option<&[String]>,
     ) -> Result<Vec<Row>, Error> {
-        let contract = self.read.schema.table(table)?;
-        let columns = projection_columns(self.read.schema, contract, projection)?;
-        let mut parameters: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(self.context.scope)];
-        let predicates =
-            super::predicate::compile(self.read.schema, contract, filters, &mut parameters)?;
-        let mut assignments = super::write_expression::assignments(
-            self.read.schema,
-            contract,
-            &values,
-            false,
-            &mut parameters,
-        )?;
-        assignments.push("_version=current._version+1".into());
-        self.read
-            .reads
-            .lock()
-            .map_err(|_| Error::CorruptData)?
-            .insert(table.to_owned());
-        let sql = format!(
-            "UPDATE {} AS current SET {} WHERE {} RETURNING {columns}",
-            self.read.schema.table_relation(contract),
-            assignments.join(","),
-            predicates
-        );
-        let rows = self
-            .read
-            .query_rows(&sql, &parameter_refs(&parameters))
-            .await?;
-        if !rows.is_empty() {
-            self.dirty.store(true, Ordering::Relaxed);
-        }
-        rows.iter()
-            .map(|row| decode_projected_row(contract, row, projection))
-            .collect()
+        let statement = self.predicate_write(table, filters, Some(values))?;
+        self.returning(statement, projection).await
     }
 
     pub async fn delete_where(
@@ -601,30 +598,105 @@ impl<'a, I: Send + Sync + 'static> WriteDb<'a, I> {
         filters: &[super::Predicate],
         projection: Option<&[String]>,
     ) -> Result<Vec<Row>, Error> {
+        let statement = self.predicate_write(table, filters, None)?;
+        self.returning(statement, projection).await
+    }
+
+    /// Update matching rows and return the PostgreSQL command count without fetching rows.
+    pub async fn update_where_count(
+        &self,
+        table: &str,
+        filters: &[super::Predicate],
+        values: super::WriteValues,
+    ) -> Result<u64, Error> {
+        self.affected_rows(table, filters, Some(values)).await
+    }
+
+    /// Delete matching rows and return the number directly deleted.
+    pub async fn delete_where_count(
+        &self,
+        table: &str,
+        filters: &[super::Predicate],
+    ) -> Result<u64, Error> {
+        self.affected_rows(table, filters, None).await
+    }
+
+    async fn affected_rows(
+        &self,
+        table: &str,
+        filters: &[super::Predicate],
+        update: Option<super::WriteValues>,
+    ) -> Result<u64, Error> {
+        let statement = self.predicate_write(table, filters, update)?;
+        self.read.read_usage()?;
+        let count = self
+            .read
+            .tx
+            .execute(&statement.sql, &parameter_refs(&statement.parameters))
+            .await?;
+        if count != 0 {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        Ok(count)
+    }
+
+    fn predicate_write(
+        &self,
+        table: &str,
+        filters: &[super::Predicate],
+        update: Option<super::WriteValues>,
+    ) -> Result<PredicateWrite<'a>, Error> {
         let contract = self.read.schema.table(table)?;
-        let columns = projection_columns(self.read.schema, contract, projection)?;
         let mut parameters: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(self.context.scope)];
         let predicates =
             super::predicate::compile(self.read.schema, contract, filters, &mut parameters)?;
+        let relation = self.read.schema.table_relation(contract);
+        let sql = if let Some(values) = update {
+            let mut assignments = super::write_expression::assignments(
+                self.read.schema,
+                contract,
+                &values,
+                false,
+                &mut parameters,
+            )?;
+            assignments.push("_version=current._version+1".into());
+            format!(
+                "UPDATE {relation} AS current SET {} WHERE {predicates}",
+                assignments.join(",")
+            )
+        } else {
+            format!("DELETE FROM {relation} WHERE {predicates}")
+        };
         self.read
             .reads
             .lock()
             .map_err(|_| Error::CorruptData)?
             .insert(table.to_owned());
-        let sql = format!(
-            "DELETE FROM {} WHERE {} RETURNING {columns}",
-            self.read.schema.table_relation(contract),
-            predicates
-        );
+        Ok(PredicateWrite {
+            contract,
+            sql,
+            parameters,
+        })
+    }
+
+    async fn returning(
+        &self,
+        statement: PredicateWrite<'_>,
+        projection: Option<&[String]>,
+    ) -> Result<Vec<Row>, Error> {
+        let columns = projection_columns(self.read.schema, statement.contract, projection)?;
         let rows = self
             .read
-            .query_rows(&sql, &parameter_refs(&parameters))
+            .query_rows(
+                &format!("{} RETURNING {columns}", statement.sql),
+                &parameter_refs(&statement.parameters),
+            )
             .await?;
         if !rows.is_empty() {
             self.dirty.store(true, Ordering::Relaxed);
         }
         rows.iter()
-            .map(|row| decode_projected_row(contract, row, projection))
+            .map(|row| decode_projected_row(statement.contract, row, projection))
             .collect()
     }
 

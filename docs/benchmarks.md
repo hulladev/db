@@ -13,6 +13,17 @@ Each suite has a matching Make `*-compare` target. `python3 scripts/bench.py
 compare --suite cdc --strict` enables the review gate. Current reports go under
 `target/benchmarks/`; running or comparing never overwrites baselines.
 
+## Application workloads
+
+Run `make application-bench` with `HULLADB_TEST_URL` pointing to a disposable local PostgreSQL database. The target prints one JSON record per workload. The PostgreSQL fixture creates a unique namespace and removes it on success. Run on the same machine and database version when comparing latency.
+
+- **Idle managed host.** Counts background cleanup passes and subscription head checks over three seconds with no application traffic. The startup cleanup may fall inside the measurement window.
+- **Subscription fan-out.** Twelve distinct authorized query groups observe commits from an independent PostgreSQL writer. Reports commit-through-last-delivery p95, snapshot bytes, handler executions, head checks and deliveries across 31 measured writes. The in-process HTTP streams exclude network latency.
+- **One-row mutation.** Updates one record with both row and storage quotas active on PostgreSQL, and updates the same keyed record at two SQLite dataset sizes. Both report p95. SQLite also reports driver statements, result rows crossing the driver boundary and SQLite `total_changes()` per operation.
+- **One-row replica update.** Applies a one-row subscription that overlaps a retained 100- or 5,000-row snapshot, then measures full snapshot replacements with a single changed row separately. Counts include bookkeeping writes. In-memory SQLite isolates the storage algorithm from disk latency.
+
+Both mutation workloads exclude seeding and five warmups. SQLite result-row counts describe driver traffic. They do not measure pages read from storage. Host operation counters describe scheduler and delivery work. Use database telemetry to measure physical I/O and deployment-specific cost.
+
 ## Sampling and comparison
 
 CDC request cases use five warmups and 31 measured samples, recording raw samples,

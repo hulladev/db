@@ -381,6 +381,8 @@ enum Operation {
         filters: Vec<super::Predicate>,
         limit: Option<i64>,
         #[serde(default)]
+        offset: i64,
+        #[serde(default)]
         order: Vec<super::Order>,
     },
     Insert {
@@ -394,11 +396,15 @@ enum Operation {
         projection: Option<Vec<String>>,
         filters: Vec<super::Predicate>,
         values: super::WriteValues,
+        #[serde(default, rename = "countOnly")]
+        count_only: bool,
     },
     Delete {
         table: String,
         projection: Option<Vec<String>>,
         filters: Vec<super::Predicate>,
+        #[serde(default, rename = "countOnly")]
+        count_only: bool,
     },
 }
 
@@ -457,9 +463,17 @@ impl Operation {
                 filters,
                 limit,
                 order,
+                offset,
             } => {
                 let rows = read
-                    .select_where_projected(&table, &filters, limit, &order, projection.as_deref())
+                    .select_where_offset(
+                        &table,
+                        &filters,
+                        limit,
+                        &order,
+                        projection.as_deref(),
+                        offset,
+                    )
                     .await?;
                 Ok(Json::Array(rows.iter().map(row_json).collect()))
             }
@@ -493,9 +507,13 @@ impl Operation {
                 projection,
                 filters,
                 values,
+                count_only,
             } => {
+                let write = write.ok_or(Error::Forbidden)?;
+                if count_only {
+                    return count_result(write, &table, &filters, projection, Some(values)).await;
+                }
                 let rows = write
-                    .ok_or(Error::Forbidden)?
                     .update_expressions_projected(&table, &filters, values, projection.as_deref())
                     .await?;
                 Ok(Json::Array(rows.iter().map(row_json).collect()))
@@ -504,15 +522,43 @@ impl Operation {
                 table,
                 filters,
                 projection,
+                count_only,
             } => {
+                let write = write.ok_or(Error::Forbidden)?;
+                if count_only {
+                    return count_result(write, &table, &filters, projection, None).await;
+                }
                 let rows = write
-                    .ok_or(Error::Forbidden)?
                     .delete_where_projected(&table, &filters, projection.as_deref())
                     .await?;
                 Ok(Json::Array(rows.iter().map(row_json).collect()))
             }
         }
     }
+}
+
+async fn count_result<I: Send + Sync + 'static>(
+    write: &WriteDb<'_, I>,
+    table: &str,
+    filters: &[super::Predicate],
+    projection: Option<Vec<String>>,
+    update: Option<super::WriteValues>,
+) -> Result<Json, Error> {
+    if projection.is_some() {
+        return Err(Error::InvalidInput(
+            "affected row counts cannot include a returning projection".into(),
+        ));
+    }
+    let count = match update {
+        Some(values) => write.update_where_count(table, filters, values).await?,
+        None => write.delete_where_count(table, filters).await?,
+    };
+    if count > 9_007_199_254_740_991 {
+        return Err(Error::InvalidInput(
+            "affected row count exceeds the safe integer range".into(),
+        ));
+    }
+    Ok(json!(count))
 }
 
 /// Private wire adapter shared by declared handlers and ordinary server access.

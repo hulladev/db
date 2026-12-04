@@ -11,8 +11,8 @@ import { bindingInfo, queryBinding, mutationBinding, type QueryCallable, type Mu
 import { createRuntimeScope, type RuntimeScope } from "./runtime.ts";
 import { deferredFunctions } from "./deferred.ts";
 import { DatabaseError, failStorageStartup, StorageStartupCleanupError } from "./error.ts";
-import { executeStorageOperation, observeStorageChanges } from "./storage-execution.ts";
-import { transactionDatabase } from "./database.ts";
+import { executeStorageOperation, observeStorageChanges, storageFootprint, type StorageFootprint } from "./storage-execution.ts";
+import { transactionDatabase, type ReadDatabase } from "./database.ts";
 import { captureInput } from "./function-input.ts";
 
 export type DatabaseState =
@@ -26,7 +26,7 @@ export type BoundFunctions<T> = T extends FunctionSignature ? FunctionBindings<T
   : T extends (...args: never[]) => unknown ? T
   : T extends object ? { readonly [K in keyof T]: BoundFunctions<T[K]> } : never;
 declare const instanceType: unique symbol;
-export type Database<S extends SchemaDefinition = SchemaDefinition, F extends FunctionSource | undefined = undefined> = ConnectedDefinition<S> & {
+export type Database<S extends SchemaDefinition = SchemaDefinition, F extends FunctionSource | undefined = undefined> = Omit<ConnectedDefinition<S>, "readTransaction" | "watchExternalChanges"> & {
   readonly [instanceType]: true;
   readonly schema: S;
   readonly state: DatabaseState;
@@ -65,7 +65,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
   let catalogue: Record<string, unknown> | undefined;
   let result!: Record<string, unknown>;
   const listeners = new Set<(state: DatabaseState) => void>();
-  const invalidations = new Set<() => void>();
+  const invalidations = new Set<(tables?: ReadonlySet<string>) => void>();
   const scopes = new Map<DatabaseIdentity, RuntimeScope>();
   const requiredSources = new Set(Object.values(schema.tables).flatMap(table => {
     const source = replicaSources.get(table)?.database;
@@ -89,40 +89,58 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     state = Object.freeze(next);
     for (const listener of [...listeners]) { try { listener(state); } catch { /* Observers do not control lifetime. */ } }
   };
-  const changed = () => { for (const listener of [...invalidations]) listener(); };
+  let stopExternal: (() => void) | undefined;
+  const syncExternalWatch = () => {
+    if (!closed && invalidations.size) {
+      stopExternal ??= local?.watchExternalChanges?.(changed);
+    } else {
+      stopExternal?.();
+      stopExternal = undefined;
+    }
+  };
+  const changed = (tables?: ReadonlySet<string>) => { for (const listener of [...invalidations]) listener(tables); };
+  async function callLocal(operation: Parameters<FunctionRuntime["call"]>[0], options: Parameters<FunctionRuntime["call"]>[1], observed?: (tables?: ReadonlySet<string>) => void) {
+    assertOpen();
+    operation = { ...operation, input: captureInput(operation.input) };
+    await opening;
+    assertOpen();
+    options.signal?.throwIfAborted();
+    if (options.offline) throw new DatabaseError({ code: "offline_unavailable", message: "Local functions execute directly; offline queuing is for remote server mutations" });
+    const definition = definitions.get(operation.name);
+    if (!definition || definition.kind !== operation.kind) throw new TypeError("This function is not registered on the database instance");
+    if (managed.size >= 64) throw new DatabaseError({ code: 'capacity', message: 'The local function queue is full' });
+    let footprint: StorageFootprint | undefined;
+    const run = (tx: ReadDatabase<S>) => {
+      footprint = storageFootprint(tx);
+      return executeDefinition(definition, { db: tx, identity: null }, operation.input);
+    };
+    const execute = () => {
+      assertOpen();
+      if (definition.kind === "query" && local!.readTransaction) return local!.readTransaction(run);
+      return local!.transaction(tx => {
+        if (definition.kind === "query") return run(Object.freeze({ select: tx.select.bind(tx) }));
+        return run(tx);
+      });
+    };
+    const execution = configuration.engine.serialTransactions ? functionTail.then(execute) : execute();
+    if (configuration.engine.serialTransactions) functionTail = execution.catch(() => {});
+    managed.add(execution);
+    let result: unknown;
+    try { result = await execution; } finally { managed.delete(execution); }
+    assertOpen();
+    if (definition.kind === "mutation") changed(footprint?.writes.size ? footprint.writes : undefined);
+    observed?.(footprint?.reads.size ? footprint.reads : undefined);
+    return result;
+  }
   const runtime: FunctionRuntime = {
     get identityEpoch() { return localEpoch; },
     get identitySignal() { return localView.signal; },
-    async call(operation, options) {
-      assertOpen();
-      operation = { ...operation, input: captureInput(operation.input) };
-      await opening;
-      assertOpen();
-      options.signal?.throwIfAborted();
-      if (options.offline) throw new DatabaseError({ code: "offline_unavailable", message: "Local functions execute directly; offline queuing is for remote server mutations" });
-      const definition = definitions.get(operation.name);
-      if (!definition || definition.kind !== operation.kind) throw new TypeError("This function is not registered on the database instance");
-      if (managed.size >= 64) throw new DatabaseError({ code: 'capacity', message: 'The local function queue is full' });
-      const execute = () => {
-        assertOpen();
-        return local!.transaction(async tx => {
-          const db = definition.kind === "query" ? Object.freeze({ select: tx.select.bind(tx) }) : tx;
-          return executeDefinition(definition, { db, identity: null }, operation.input);
-        });
-      };
-      const execution = configuration.engine.serialTransactions ? functionTail.then(execute) : execute();
-      if (configuration.engine.serialTransactions) functionTail = execution.catch(() => {});
-      managed.add(execution);
-      let result: unknown;
-      try { result = await execution; } finally { managed.delete(execution); }
-      assertOpen();
-      if (definition.kind === "mutation") changed();
-      return result;
-    },
+    call: (operation, options) => callLocal(operation, options),
     watch(operation, observer, options) {
       assertOpen();
       operation = { ...operation, input: captureInput(operation.input) };
       let active = true, running = false, dirty = true;
+      let dependencies: ReadonlySet<string> | undefined;
       const update = async () => {
         dirty = true;
         if (running || !active) return;
@@ -130,16 +148,25 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
         while (dirty && active) {
           dirty = false;
           try {
-            const data = await runtime.call(operation, options);
+            const data = await callLocal(operation, options, tables => { dependencies = tables; });
             if (active) observer({ status: "success", data, isStale: false, isOptimistic: false });
-          } catch (error) { if (active) observer({ status: "error", error }); }
+          } catch (error) {
+            dependencies = undefined;
+            if (active) observer({ status: "error", error });
+          }
         }
         running = false;
       };
-      const invalidate = () => { void update(); };
-      const stop = () => { active = false; invalidations.delete(invalidate); options.signal?.removeEventListener("abort", stop); lifetime.signal.removeEventListener("abort", terminate); };
+      const invalidate = (tables?: ReadonlySet<string>) => {
+        // While a query is running, the previous dependency set may be obsolete.
+        const current = dependencies;
+        if (!running && tables && current && ![...tables].some(table => current.has(table))) return;
+        void update();
+      };
+      const stop = () => { active = false; invalidations.delete(invalidate); syncExternalWatch(); options.signal?.removeEventListener("abort", stop); lifetime.signal.removeEventListener("abort", terminate); };
       const terminate = () => { if (active) observer({ status: "error", error: lifetime.signal.reason }); stop(); };
       invalidations.add(invalidate);
+      syncExternalWatch();
       options.signal?.addEventListener("abort", stop, { once: true });
       lifetime.signal.addEventListener("abort", terminate, { once: true });
       if (options.signal?.aborted) stop(); else invalidate();
@@ -203,6 +230,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
         } catch (error) { await failStorageStartup(error, () => storage.close()); }
       }
       local = storage;
+      syncExternalWatch();
       if (closed) return;
       publish({ status: "ready" });
       for (const scope of scopes.values()) scope.refresh();
@@ -218,6 +246,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     if (publicTransactions) return Promise.reject(new DatabaseError({ code: 'transaction_scope', message: 'Close the database after its explicit transaction completes' }));
     if (!closing) {
       closed = true;
+      syncExternalWatch();
       // Install before notifying observers: close() can be called reentrantly.
       closing = opening.then(async () => { await Promise.allSettled([...managed]); await local?.close(); }, () => undefined);
       lifetime.abort(new DatabaseError({ code: 'disposed', message: 'The database instance is closed' }));
@@ -232,8 +261,9 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
   };
   const operations = transactionDatabase(schema, true, async (operation, validate) => {
     const db = await getLocal();
-    const value = await executeStorageOperation(db, operation, validate);
-    if (["insert", "update", "delete"].includes(operation.method as string)) changed();
+    let tables: ReadonlySet<string> | undefined;
+    const value = await executeStorageOperation(db, operation, validate, affected => { tables = affected; });
+    if (["insert", "update", "delete"].includes(operation.method as string)) changed(tables);
     return value;
   });
   result = {

@@ -1,4 +1,4 @@
-use super::{Error, ManagedSchema, ManagedStore};
+use super::{Error, ManagedSchema, ManagedStore, quota_accounting};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio_postgres::Transaction;
@@ -147,8 +147,34 @@ impl ManagedStore {
         self.require_initialized()?;
         quota.validate()?;
         let tx = self.client.transaction().await?;
-        lock_scope(&tx, &self.schema, scope).await?;
-        quota.check(usage(&tx, &self.schema, scope).await?, None)?;
+        // Open the same maintenance fence as a schema migration. This drains
+        // managed writers before seeding counters and changing the policy.
+        tx.batch_execute(&format!(
+            "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+            self.schema.relation("metadata")
+        ))
+        .await?;
+        super::store::head(&tx, &self.schema, scope, true).await?;
+        let accounting = quota_accounting::installed(&tx, &self.schema).await?;
+        let track_data = quota.max_rows.is_some() || quota.max_data_bytes.is_some();
+        if track_data {
+            quota_accounting::lock_application(
+                &tx,
+                &self.schema,
+                self.schema.contract.tables().len(),
+            )
+            .await?;
+        }
+        let usage = usage(&tx, &self.schema, scope).await?;
+        quota.check(usage, None)?;
+        if track_data {
+            if !accounting {
+                quota_accounting::install(&tx, &self.schema).await?;
+            }
+            quota_accounting::record(&tx, &self.schema, scope, usage).await?;
+        } else if accounting {
+            quota_accounting::disable_scope(&tx, &self.schema, scope).await?;
+        }
         tx.execute(&format!("INSERT INTO {} VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(scope) DO UPDATE SET max_rows=$2,max_data_bytes=$3,max_receipt_bytes=$4,max_result_bytes=$5,max_outbox_jobs=$6,max_outbox_bytes=$7", self.schema.relation("quotas")),
             &[&scope, &quota.max_rows, &quota.max_data_bytes, &quota.max_receipt_bytes, &quota.max_result_bytes, &quota.max_outbox_jobs, &quota.max_outbox_bytes]).await?;
         tx.commit().await?;
@@ -214,7 +240,7 @@ impl ManagedStore {
             )
             .await?
             .get(0);
-        let quota = quota(&tx, &self.schema, scope).await?;
+        let (quota, _) = quota(&tx, &self.schema, scope).await?;
         let usage = usage(&tx, &self.schema, scope).await?;
         let receipts = tx.query_one(&format!("SELECT count(*) FILTER (WHERE NOT expired), count(*) FILTER (WHERE expired), GREATEST(0,EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP-min(created_at) FILTER (WHERE NOT expired)))*1000)::bigint FROM {} WHERE scope=$1", self.schema.relation("receipts")), &[&scope]).await?;
         // GREATEST ignores NULL in PostgreSQL, so explicitly preserve an absent age.
@@ -386,6 +412,15 @@ impl ManagedStore {
             self.schema.relation("quotas"),
             self.schema.relation("outbox"),
         ];
+        if quota_accounting::installed(&tx, &self.schema).await? {
+            relations.push(self.schema.relation("quota_usage"));
+            let function = self.schema.relation("account_quota_usage");
+            tx.batch_execute(&format!(
+                "REVOKE ALL ON FUNCTION {function}() FROM PUBLIC,{runtime},{backup},{worker};
+                 ALTER FUNCTION {function}() OWNER TO {owner}"
+            ))
+            .await?;
+        }
         relations.extend(
             self.schema
                 .contract
@@ -464,85 +499,172 @@ pub(super) async fn usage(
     schema: &ManagedSchema,
     scope: Uuid,
 ) -> Result<Usage, Error> {
-    let mut result = Usage::default();
+    measure_usage(
+        tx,
+        schema,
+        scope,
+        &ScopeQuota {
+            max_rows: Some(i64::MAX),
+            max_data_bytes: Some(i64::MAX),
+            max_receipt_bytes: Some(i64::MAX),
+            max_outbox_jobs: Some(i64::MAX),
+            max_outbox_bytes: Some(i64::MAX),
+            ..ScopeQuota::default()
+        },
+    )
+    .await
+}
+
+fn count_expression(enabled: bool) -> &'static str {
+    if enabled { "count(*)" } else { "0::bigint" }
+}
+
+fn sum_expression(enabled: bool, value: &str) -> String {
+    if enabled {
+        format!("COALESCE(sum({value}),0)::bigint")
+    } else {
+        "0::bigint".to_owned()
+    }
+}
+
+pub(super) async fn application_usage(
+    tx: &Transaction<'_>,
+    schema: &ManagedSchema,
+    scope: Uuid,
+    rows: bool,
+    data_bytes: bool,
+) -> Result<Usage, Error> {
+    let count = count_expression(rows);
+    let bytes = sum_expression(data_bytes, "pg_column_size((SELECT t))");
+    let mut usage = Usage::default();
     for table in schema.contract.tables() {
-        let row = tx.query_one(&format!("SELECT count(*)::bigint,COALESCE(sum(pg_column_size(t)),0)::bigint FROM {} t WHERE _scope=$1", schema.table_relation(table)), &[&scope]).await?;
-        result.rows = result
+        let relation = schema.table_relation(table);
+        let row = tx
+            .query_one(
+                &format!("SELECT {count},{bytes} FROM {relation} t WHERE _scope=$1"),
+                &[&scope],
+            )
+            .await?;
+        usage.rows = usage
             .rows
             .checked_add(row.get(0))
             .ok_or(Error::CorruptData)?;
-        result.data_bytes = result
+        usage.data_bytes = usage
             .data_bytes
             .checked_add(row.get(1))
             .ok_or(Error::CorruptData)?;
     }
-    let outbox = tx.query_one(&format!("SELECT count(*)::bigint,COALESCE(sum(octet_length(payload::text)+octet_length(name)),0)::bigint FROM {} t WHERE scope=$1", schema.relation("outbox")), &[&scope]).await?;
-    result.outbox_jobs = outbox.get(0);
-    result.outbox_bytes = outbox.get(1);
-    result.receipt_bytes = tx
-        .query_one(
-            &format!(
-                "SELECT COALESCE(sum(pg_column_size(t)),0)::bigint FROM {} t WHERE scope=$1",
-                schema.relation("receipts")
-            ),
-            &[&scope],
-        )
-        .await?
-        .get(0);
-    let admission_bytes: i64 = tx
-        .query_one(
-            &format!(
-                "SELECT COALESCE(sum(pg_column_size(a)+CASE WHEN status='pending' THEN {} ELSE 0 END),0)::bigint FROM {} a WHERE scope=$1",
-                hulladb_schema::protocol::MAX_APPLICATION_ERROR_BYTES + 128,
-                schema.relation("admissions")
-            ),
-            &[&scope],
-        )
-        .await?
-        .get(0);
-    let ticket_bytes: i64 = tx
-        .query_one(
-            &format!(
-                "SELECT COALESCE(sum(pg_column_size(t)),0)::bigint FROM {} t WHERE scope=$1",
-                schema.relation("tickets")
-            ),
-            &[&scope],
-        )
-        .await?
-        .get(0);
-    result.receipt_bytes = result
-        .receipt_bytes
-        .checked_add(admission_bytes)
-        .and_then(|bytes| bytes.checked_add(ticket_bytes))
-        .ok_or(Error::CorruptData)?;
-    Ok(result)
+    Ok(usage)
 }
+
+async fn measure_usage(
+    tx: &Transaction<'_>,
+    schema: &ManagedSchema,
+    scope: Uuid,
+    limits: &ScopeQuota,
+) -> Result<Usage, Error> {
+    let mut usage = if limits.max_rows.is_some() || limits.max_data_bytes.is_some() {
+        application_usage(
+            tx,
+            schema,
+            scope,
+            limits.max_rows.is_some(),
+            limits.max_data_bytes.is_some(),
+        )
+        .await?
+    } else {
+        Usage::default()
+    };
+    if limits.max_outbox_jobs.is_some() || limits.max_outbox_bytes.is_some() {
+        let count = count_expression(limits.max_outbox_jobs.is_some());
+        let bytes = sum_expression(
+            limits.max_outbox_bytes.is_some(),
+            "octet_length(payload::text)+octet_length(name)",
+        );
+        let relation = schema.relation("outbox");
+        let row = tx
+            .query_one(
+                &format!("SELECT {count},{bytes} FROM {relation} WHERE scope=$1"),
+                &[&scope],
+            )
+            .await?;
+        usage.outbox_jobs = row.get(0);
+        usage.outbox_bytes = row.get(1);
+    }
+    if limits.max_receipt_bytes.is_some() {
+        let receipts = schema.relation("receipts");
+        let admissions = schema.relation("admissions");
+        let tickets = schema.relation("tickets");
+        let reserve = hulladb_schema::protocol::MAX_APPLICATION_ERROR_BYTES + 128;
+        usage.receipt_bytes = tx.query_one(
+            &format!("SELECT
+                (SELECT COALESCE(sum(pg_column_size(t)),0) FROM {receipts} t WHERE scope=$1) +
+                (SELECT COALESCE(sum(pg_column_size(a)+CASE WHEN status='pending' THEN {reserve} ELSE 0 END),0) FROM {admissions} a WHERE scope=$1) +
+                (SELECT COALESCE(sum(pg_column_size(t)),0) FROM {tickets} t WHERE scope=$1)"),
+            &[&scope],
+        ).await?.get(0);
+    }
+    Ok(usage)
+}
+
 pub(super) async fn enforce_quota(
     tx: &Transaction<'_>,
     schema: &ManagedSchema,
     scope: Uuid,
-    result_bytes: i64,
+    changes: QuotaChanges,
 ) -> Result<(), Error> {
-    let quota = quota(tx, schema, scope).await?;
-    if quota != ScopeQuota::default() {
-        quota.check(usage(tx, schema, scope).await?, Some(result_bytes))?;
+    let (mut quota, accounting) = quota(tx, schema, scope).await?;
+    if !changes.data {
+        quota.max_rows = None;
+        quota.max_data_bytes = None;
     }
-    Ok(())
+    if !changes.outbox {
+        quota.max_outbox_jobs = None;
+        quota.max_outbox_bytes = None;
+    }
+    if !changes.receipts {
+        quota.max_receipt_bytes = None;
+    }
+    // A large result can be rejected without examining any stored rows.
+    quota.check(Usage::default(), changes.result_bytes)?;
+    if accounting && (quota.max_rows.is_some() || quota.max_data_bytes.is_some()) {
+        let recorded = quota_accounting::usage(tx, schema, scope)
+            .await?
+            .ok_or(Error::CorruptData)?;
+        quota.check(recorded, None)?;
+        quota.max_rows = None;
+        quota.max_data_bytes = None;
+    }
+    quota.check(measure_usage(tx, schema, scope, &quota).await?, None)
 }
+
+#[derive(Default)]
+pub(super) struct QuotaChanges {
+    pub data: bool,
+    pub outbox: bool,
+    pub receipts: bool,
+    pub result_bytes: Option<i64>,
+}
+
 async fn quota(
     tx: &Transaction<'_>,
     schema: &ManagedSchema,
     scope: Uuid,
-) -> Result<ScopeQuota, Error> {
-    let row = tx.query_opt(&format!("SELECT max_rows,max_data_bytes,max_receipt_bytes,max_result_bytes,max_outbox_jobs,max_outbox_bytes FROM {} WHERE scope=$1", schema.relation("quotas")), &[&scope]).await?;
+) -> Result<(ScopeQuota, bool), Error> {
+    let row = tx.query_opt(&format!("SELECT max_rows,max_data_bytes,max_receipt_bytes,max_result_bytes,max_outbox_jobs,max_outbox_bytes,to_regclass($2) IS NOT NULL FROM {} WHERE scope=$1", schema.relation("quotas")), &[&scope, &schema.relation("quota_usage")]).await?;
     Ok(row
-        .map(|row| ScopeQuota {
-            max_rows: row.get(0),
-            max_data_bytes: row.get(1),
-            max_receipt_bytes: row.get(2),
-            max_result_bytes: row.get(3),
-            max_outbox_jobs: row.get(4),
-            max_outbox_bytes: row.get(5),
+        .map(|row| {
+            (
+                ScopeQuota {
+                    max_rows: row.get(0),
+                    max_data_bytes: row.get(1),
+                    max_receipt_bytes: row.get(2),
+                    max_result_bytes: row.get(3),
+                    max_outbox_jobs: row.get(4),
+                    max_outbox_bytes: row.get(5),
+                },
+                row.get(6),
+            )
         })
         .unwrap_or_default())
 }
