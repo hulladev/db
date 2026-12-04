@@ -36,6 +36,11 @@ test("D1 mutations commit atomically, deduplicate retries and refresh live queri
   const call = path => mf.dispatchFetch("http://worker" + path);
   assert.equal((await call("/init")).status, 200);
   assert.equal((await call("/init")).status, 200);
+  assert.deepEqual((await Promise.all([call("/empty"), call("/empty")])).map(r => r.status), [200, 200]);
+  assert.equal((await call("/empty-conflict")).status, 409);
+  const receipt = await (await call("/receipt")).json();
+  assert.ok(Math.abs(receipt.created_at - Date.now() / 1000) < 10);
+  assert.deepEqual(await (await call("/list")).json(), { revision: "0", prices: [] });
   const responses = await Promise.all([call("/seed"), call("/seed")]);
   assert.deepEqual(responses.map(r => r.status), [200, 200]);
   assert.equal((await call("/conflict")).status, 409);
@@ -51,5 +56,22 @@ test("D1 mutations commit atomically, deduplicate retries and refresh live queri
   const reconnected = events(await call("/watch"));
   try {
     assert.deepEqual(await reconnected.read(), ["21", "31"]);
-  } finally { await reconnected.cancel(); }
+  } finally { await reconnected.cancel(); }  assert.equal((await call("/attach")).status, 200);
+  const pair = events(await call("/watch-pair"));
+  try {
+    const initial = [await pair.read(), await pair.read()];
+    assert.deepEqual(initial.map(event => event.labels), [["attached"], ["attached"]]);
+    assert.equal((await call("/audit")).status, 200);
+    await new Promise(resolve => setTimeout(resolve, 125));
+    assert.equal((await call("/cascade")).status, 200);
+    const changed = [await pair.read(), await pair.read()];
+    assert.deepEqual(changed.map(event => event.labels), [[], []]);
+    assert.equal(changed[0].polls, changed[1].polls);
+    assert.equal(changed[1].snapshots, 4);
+    const retired = [await pair.read(), await pair.read()];
+    assert.deepEqual(retired.map(event => event.error), ["live_reconnect", "live_reconnect"]);
+    assert.equal(retired[1].polls + retired[1].snapshots, 32);
+  } finally { await pair.cancel(); }
+
+
 });
