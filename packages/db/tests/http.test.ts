@@ -655,6 +655,23 @@ test("SSE handles fragmented UTF-8 and CR/LF while rejecting truncated and overs
   }
 });
 
+test("SSE charges UTF-8 bytes per frame across chunks and validates partial scalars before a line ends", async () => {
+  const encode = (s: string) => new TextEncoder().encode(s);
+  async function parse(parts: Uint8Array[], limit: number) {
+    const body = new ReadableStream<Uint8Array>({ start(controller) {
+      for (const part of parts) controller.enqueue(part);
+      controller.close();
+    } });
+    const data: string[] = [];
+    for await (const event of sseEvents(body, limit)) data.push(event.data);
+    return data;
+  }
+  const both = encode("data: 🦀\r\n\r\ndata: 🦀\n\n");
+  expect(await parse([both.subarray(0, 7), both.subarray(7)], 12)).toEqual(["🦀", "🦀"]);
+  await expect(parse([both], 11)).rejects.toThrow("budget");
+  await expect(parse([encode("data: "), Uint8Array.of(0xe2), encode("\n\n")], 100)).rejects.toThrow();
+});
+
 test("an observer changing identity cannot deliver the retired result to another observer", async () => {
   const { authenticate } = setup();
   let changed = false;
