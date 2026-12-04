@@ -320,11 +320,26 @@ async fn role_provisioning_separates_runtime_worker_operator_and_backup_privileg
         )
         .await
         .unwrap();
-    store.provision_roles(&roles).await.unwrap();
     let (client, connection) = tokio_postgres::connect(&url(), tokio_postgres::NoTls)
         .await
         .unwrap();
     let connection = tokio::spawn(connection);
+    // Restoring an archive without ACLs restores PostgreSQL's default PUBLIC EXECUTE.
+    let function = format!("\"{}\".account_quota_usage()", store.schema().namespace());
+    client
+        .batch_execute(&format!("GRANT EXECUTE ON FUNCTION {function} TO PUBLIC"))
+        .await
+        .unwrap();
+    store.provision_roles(&roles).await.unwrap();
+    let can_execute: bool = client
+        .query_one(
+            "SELECT has_function_privilege($1::text, $2::text, 'EXECUTE')",
+            &[&roles.runtime, &function],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!can_execute);
     let login = format!("login_{suffix}");
     let password = Uuid::now_v7().simple().to_string();
     client.batch_execute(&format!("CREATE ROLE \"{login}\" LOGIN PASSWORD '{password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")).await.unwrap();

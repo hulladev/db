@@ -414,9 +414,10 @@ impl ManagedStore {
         ];
         if quota_accounting::installed(&tx, &self.schema).await? {
             relations.push(self.schema.relation("quota_usage"));
+            let function = self.schema.relation("account_quota_usage");
             tx.batch_execute(&format!(
-                "ALTER FUNCTION {}() OWNER TO {owner}",
-                self.schema.relation("account_quota_usage")
+                "REVOKE ALL ON FUNCTION {function}() FROM PUBLIC,{runtime},{backup},{worker};
+                 ALTER FUNCTION {function}() OWNER TO {owner}"
             ))
             .await?;
         }
