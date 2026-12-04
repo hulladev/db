@@ -17,5 +17,5 @@ export const sqlite = sqliteFactory(async (schema, settings, initialize) => {
         : (await import("./node-driver.ts")).nodeSQLiteDriver(settings.filename));
     }
     const { openSQLiteDatabase } = await import("./runtime.ts");
-    return openSQLiteDatabase(schema, driver, settings, initialize);
+    return openSQLiteDatabase(schema, driver, settings, initialize, settings.filename === ":memory:");
 });
