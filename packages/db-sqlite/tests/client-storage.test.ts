@@ -41,6 +41,12 @@ test("replica storage preserves overlap, exact scalars, account fences and queue
     await expect(store.update(key, { ...sent, input: "x".repeat(16 * 1024 * 1024) }, sent)).rejects.toMatchObject({ code: "capacity" });
     expect(await store.mutations(key)).toEqual([sent]);
     await db.close();
+    // Simulate a file written by the previous adapter, before the derived index existed.
+    const legacy = await bunSQLiteDriver(filename);
+    try {
+      await legacy.execute("DROP TABLE _hulla_client_replica");
+      await legacy.execute("DROP TABLE _hulla_client_replica_revisions");
+    } finally { await legacy.close(); }
     db = await openSQLiteDatabase(device, await bunSQLiteDriver(filename));
     store = clientStorage(db, schemaIdentity(primary));
     expect(await store.mutations(key)).toEqual([sent]);
@@ -114,5 +120,63 @@ test('large replica downloads batch native writes within a portable parameter bu
     expect(await db.select('notes')).toHaveLength(survivors.length);
     await store.forgetSnapshot(key, 'bulk');
     expect(await db.select('notes')).toEqual([]);
+  } finally { await db.close(); }
+});
+
+test("refreshes only changed physical rows, preserving overlap and revoking a failed round atomically", async () => {
+  const driver = await bunSQLiteDriver(":memory:");
+  const physicalWrites: unknown[][] = [];
+  const membershipWrites: number[] = [];
+  let failNextPhysicalInsert = false;
+  const db = await openSQLiteDatabase(device, {
+    execute(sql, parameters = []) {
+      if (/^(INSERT INTO|DELETE FROM) _hulla_client_replica[ (]/.test(sql)) membershipWrites.push(parameters.length);
+      if (/^(INSERT INTO|DELETE FROM) "_hulla_t0"/.test(sql)) {
+        physicalWrites.push([...parameters]);
+        if (failNextPhysicalInsert && sql.startsWith("INSERT")) {
+          failNextPhysicalInsert = false;
+          throw new Error("Injected physical insert failure");
+        }
+      }
+      return driver.execute(sql, parameters);
+    },
+    close: () => driver.close(),
+  }, {}, true);
+  try {
+    const store = clientStorage(db, schemaIdentity(primary));
+    await store.activate(key);
+    await store.bind(key, owner);
+    const original = { id: rowId, title: "Original", count: 4n };
+    const unchanged = { id: crypto.randomUUID(), title: "Unchanged", count: 9n };
+    const fallback = { ...original, title: "Fallback" };
+    await store.saveSnapshot(key, "overlap", snapshot("1", null), contract, [fallback]);
+    await store.saveSnapshot(key, "main", snapshot("2", null), contract, [original, unchanged]);
+    physicalWrites.length = 0;
+    membershipWrites.length = 0;
+    const updated = { ...original, title: "Updated" };
+    await store.saveSnapshot(key, "main", snapshot("3", null), contract, [updated, unchanged]);
+    expect(physicalWrites).toEqual([[rowId], [updated.title, "4", rowId]]);
+    expect(membershipWrites).toEqual([4]);
+    physicalWrites.length = 0;
+    await store.saveSnapshot(key, "main", snapshot("2", null), contract, "malformed stale rows");
+    expect(await db.select("notes").orderBy("title")).toEqual([unchanged, updated]);
+    expect(physicalWrites).toEqual([]);
+
+    await store.saveSnapshot(key, "overlap", snapshot("4", null), contract, [fallback]);
+    expect(await db.select("notes").orderBy("title")).toEqual([fallback, unchanged]);
+    await store.saveSnapshot(key, "main", snapshot("5", null), contract, [updated, unchanged]);
+    expect(await db.select("notes").orderBy("title")).toEqual([unchanged, updated]);
+
+    const revoked = { id: crypto.randomUUID(), title: "Revoked", count: 10n };
+    await store.saveSnapshot(key, "other", snapshot("3", null), contract, [revoked]);
+    failNextPhysicalInsert = true;
+    await expect(store.apply(key, [
+      { query: "main", snapshot: snapshot("6", null), replica: contract, rows: [original, unchanged] },
+      { query: "other" },
+    ])).rejects.toThrow("Injected physical insert failure");
+    expect(await db.select("notes")).toEqual([fallback]);
+    expect(await store.snapshot(key, "main")).toBeUndefined();
+    expect(await store.snapshot(key, "other")).toBeUndefined();
+    expect(await store.snapshot(key, "overlap")).toMatchObject({ revision: "4" });
   } finally { await db.close(); }
 });

@@ -20,6 +20,32 @@ type TableLayout = {
   selection: string;
 };
 
+const layouts = new WeakMap<SchemaDefinition, {
+  tables: readonly CompiledTable[];
+  layout: Map<string, TableLayout>;
+  contract: string;
+}>();
+function layoutFor(schema: SchemaDefinition) {
+  const cached = layouts.get(schema);
+  if (cached) return cached;
+  const tables = compileSchema(schema);
+  const layout = new Map(tables.map((table, index) => {
+    const fields = Object.entries(table.fields);
+    const columns = new Map(fields.map(([name], index) => [name, quote(`c${index}`)]));
+    const selection = fields.map(([name, field]) => {
+      const column = columns.get(name)!;
+      return `${field.scalar === "int64" ? `CAST(${column} AS TEXT)` : column} AS ${quote(name)}`;
+    }).join(", ");
+    return [table.name, { table, physical: quote(`_hulla_t${index}`), columns, fields, selection }];
+  }));
+  const contract = JSON.stringify(schemaDescriptor(schema));
+  if (tables.some(table => typeof table.keyGeneration === "object"))
+    throw new TypeError("SQLite custom key handlers are not supported; supply explicit keys with keyGeneration: 'none'");
+  const compiled = { tables, layout, contract };
+  layouts.set(schema, compiled);
+  return compiled;
+}
+
 export class SQLiteEngine {
   readonly tables: readonly CompiledTable[];
   readonly contract: string;
@@ -33,19 +59,10 @@ export class SQLiteEngine {
   }) {
     this.driver = driver;
     this.randomBytes = randomBytes;
-    this.tables = compileSchema(schema);
-    this.#layout = new Map(this.tables.map((table, index) => {
-      const fields = Object.entries(table.fields);
-      const columns = new Map(fields.map(([name], index) => [name, quote(`c${index}`)]));
-      const selection = fields.map(([name, field]) => {
-        const column = columns.get(name)!;
-        return `${field.scalar === "int64" ? `CAST(${column} AS TEXT)` : column} AS ${quote(name)}`;
-      }).join(", ");
-      return [table.name, { table, physical: quote(`_hulla_t${index}`), columns, fields, selection }];
-    }));
-    this.contract = JSON.stringify(schemaDescriptor(schema));
-    if (this.tables.some(table => typeof table.keyGeneration === "object"))
-      throw new TypeError("SQLite custom key handlers are not supported; supply explicit keys with keyGeneration: 'none'");
+    const compiled = layoutFor(schema);
+    this.tables = compiled.tables;
+    this.#layout = compiled.layout;
+    this.contract = compiled.contract;
   }
   execute(sql: string, parameters: readonly SQLiteValue[] = []) { return Promise.resolve(this.driver.execute(sql, parameters)); }
   table(name: string) {
