@@ -57,8 +57,19 @@ its receipt and before COMMIT. Exceeding a
 limit rolls back rows, versions, revision and receipt together. Existing request
 recovery remains possible at capacity. `scope_usage` reads a consistent snapshot.
 These checks apply to admin transactions too and coordinate through PostgreSQL
-across service instances. Usage scans configured scopes on every write; measure
-latency and serialization retries with representative tenant sizes before scaling.
+across service instances. Application row and stored-byte limits use counters
+updated in the same PostgreSQL transaction as row changes, including cascaded
+writes. Result-size checks compare the encoded result directly. Receipt and
+outbox limits scan their own records when an operation changes them.
+Operator usage reports scan stored rows for reconciliation.
+
+Setting a row or data-byte quota with provisioning credentials installs and
+seeds the application counters. For an existing installation with these quotas,
+reapply one configured row or byte quota during maintenance to seed all scopes
+that already have either limit. The installation drains managed operations and
+scans existing application data once. Before installation, limits continue to
+use exact usage scans. Additive migrations rebuild affected storage accounting
+before checking quotas and publishing the new schema.
 
 Stored bytes use PostgreSQL `pg_column_size` of tuples, excluding indexes, WAL,
 page overhead, backups and some external TOAST storage. This is an accounting

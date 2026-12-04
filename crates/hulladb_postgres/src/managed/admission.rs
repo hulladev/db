@@ -8,7 +8,9 @@
 //! a retired identity. Failure rows retain bounded public codes or intentional application payloads.
 //! The scope receipt quota includes tickets, admission tuples and a bounded application-error
 //! per-admission reserve for publishing failure after business rollback.
-use super::{Context, Error, ManagedSchema, ManagedStore, Receipt, Registry};
+use super::{
+    Context, Error, ManagedSchema, ManagedStore, Receipt, Registry, operations::QuotaChanges,
+};
 use serde_json::Value as Json;
 use tokio_postgres::{IsolationLevel, Row, Transaction};
 use uuid::Uuid;
@@ -213,7 +215,16 @@ impl ManagedStore {
             ],
         )
         .await?;
-        super::operations::enforce_quota(&tx, &self.schema, context.scope, 0).await?;
+        super::operations::enforce_quota(
+            &tx,
+            &self.schema,
+            context.scope,
+            QuotaChanges {
+                receipts: true,
+                ..QuotaChanges::default()
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(AdmissionTicket {
             id,
@@ -426,7 +437,16 @@ impl ManagedStore {
                 )
                 .await?;
             if count > 0 {
-                super::operations::enforce_quota(&tx, &self.schema, context.scope, 0).await?;
+                super::operations::enforce_quota(
+                    &tx,
+                    &self.schema,
+                    context.scope,
+                    QuotaChanges {
+                        receipts: true,
+                        ..QuotaChanges::default()
+                    },
+                )
+                .await?;
             }
             if count == 0 {
                 let row = request(&tx, &self.schema, context, request_id, false)
