@@ -1,5 +1,13 @@
 # @hulla/db-vue
 
+## 0.5.0
+
+### Patch Changes
+
+- Updated dependencies [2802b09]
+- Updated dependencies [bceb30a]
+  - @hulla/db@0.5.0
+
 ## 0.4.0
 
 ### Patch Changes
