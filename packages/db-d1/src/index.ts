@@ -1,4 +1,4 @@
-import { liveQuery } from "./live.ts";
+import { liveQueries } from "./live.ts";
 import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, SchemaDefinition } from "@hulla/db";
 import {
   DatabaseError, MutationOperation, parsePatch, prepareInsert, replicaSources, transactionDatabase,
@@ -42,9 +42,9 @@ export interface D1Write<K = unknown> {
   readonly [writeBrand]: true;
 }
 
-type Options<S extends SchemaDefinition, P extends Prepared> = { schema: S; binding: Binding<P> };
+type Options<S extends SchemaDefinition, P extends Prepared> = { schema: S; binding: Binding<P>; liveCallLimit?: number };
 export interface D1DatabaseHandle<S extends SchemaDefinition> extends ReadDatabase<S> {
-  live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options?: { pollIntervalMs?: number }): QueryHandle<T>;
+  live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options?: { pollIntervalMs?: number; maxDurationMs?: number }): QueryHandle<T>;
   readonly prepare: {
     insert<T extends Table<S>>(name: T, input: Insert<S, T>): D1Write<Id<S, T>>;
     upsert<T extends Table<S>>(name: T, input: Insert<S, T>): D1Write<Id<S, T>>;
@@ -55,10 +55,11 @@ export interface D1DatabaseHandle<S extends SchemaDefinition> extends ReadDataba
   revision(): Promise<string>;
 }
 
-async function open<S extends SchemaDefinition, P extends Prepared>({ schema, binding }: Options<S, P>, initialize: boolean): Promise<D1DatabaseHandle<S>> {
+async function open<S extends SchemaDefinition, P extends Prepared>({ schema, binding, liveCallLimit = 32 }: Options<S, P>, initialize: boolean): Promise<D1DatabaseHandle<S>> {
   if (Object.values(schema.tables).some(table => replicaSources.has(table))) {
     throw new TypeError("D1 requires authoritative tables");
   }
+  if (!Number.isSafeInteger(liveCallLimit) || liveCallLimit < 1) throw new RangeError("liveCallLimit must be a positive integer");
   const storage = executor(binding);
   const engine = new SQLiteEngine(storage, schema);
   const marker = "_hulla_d1_meta";
@@ -68,7 +69,8 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
       await storage.batch([
         { sql: `CREATE TABLE ${marker} (id INTEGER PRIMARY KEY CHECK(id = 1), contract TEXT NOT NULL, revision INTEGER NOT NULL) STRICT` },
         { sql: `INSERT INTO ${marker} VALUES (1, ?, 0)`, parameters: [engine.contract] },
-        { sql: "CREATE TABLE _hulla_d1_receipts (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL) STRICT" },
+        { sql: "CREATE TABLE _hulla_d1_receipts (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT" },
+        { sql: "CREATE TABLE _hulla_d1_table_revisions (name TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT" },
         ...Array.from(engine.schemaStatements(), sql => ({ sql })),
       ]);
     } catch (error) {
@@ -78,11 +80,17 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
   }
   const [meta] = await storage.execute(`SELECT contract FROM ${marker} WHERE id = 1`);
   if (meta?.contract !== engine.contract) throw new DatabaseError({ code: "schema_mismatch", message: "D1 schema differs from the application contract" });
-  const commands = new WeakMap<D1Write, SQLiteStatement>();
-  function write<K>(key: K, statement: SQLiteStatement): D1Write<K> {
+  const markers = "_hulla_d1_table_revisions";
+  type Command = { table: CompiledTable; statement: SQLiteStatement };
+  const commands = new WeakMap<D1Write, Command>();
+  function write<K>(table: CompiledTable, key: K, statement: SQLiteStatement): D1Write<K> {
     const command: D1Write<K> = Object.freeze({ key, [writeBrand]: true as const });
-    commands.set(command, statement);
+    commands.set(command, { table, statement });
     return command;
+  }
+  const dependents = new Map(engine.tables.map(table => [table.name, new Set<string>()]));
+  for (const table of engine.tables) for (const field of Object.values(table.fields)) {
+    if (typeof field.target === "string" && field.onDelete !== "restrict") dependents.get(field.target)?.add(table.name);
   }
   function encode(table: CompiledTable, name: string, value: unknown) {
     const encoded = table.fields[name]!.encode(value);
@@ -103,14 +111,16 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
       sql += assignments.length ? `DO UPDATE SET ${assignments.join(", ")}` : "DO NOTHING";
     }
     const key = table.fields[table.primaryKey]!.decode(row[table.primaryKey]) as Id<S, T>;
-    return write(key, { ...statement, sql });
+    return write(table, key, { ...statement, sql });
   }
   const read = transactionDatabase(schema, false, operation => engine.operation(operation)) as ReadDatabase<S>;
   const head = { sql: `SELECT CAST(revision AS TEXT) AS revision FROM ${marker} WHERE id = 1` };
+  const watch = liveQueries(schema, storage, { sql: `SELECT CAST(revision AS TEXT) AS revision,
+    (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${markers}) AS tables FROM ${marker} WHERE id=1` }, liveCallLimit);
   return {
     select: read.select,
-    live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number } = {}) {
-      return liveQuery(schema, storage, head, query, options.pollIntervalMs ?? 2000);
+    live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
+      return watch(query, options.pollIntervalMs ?? 2000, options.maxDurationMs ?? 300_000);
     },
     prepare: {
       insert: <T extends Table<S>>(name: T, input: Insert<S, T>) => insertion(name, input, false),
@@ -123,28 +133,36 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
         if (!assignments.length) throw new TypeError("D1 updates require at least one field");
         const primary = table.primaryKey;
         const where = `${engine.column(table, primary)} = ${engine.bind(table, primary, encode(table, primary, key), parameters)}`;
-        return write(key, { sql: `UPDATE ${engine.physical(table)} SET ${assignments.join(", ")} WHERE ${where}`, parameters });
+        return write(table, key, { sql: `UPDATE ${engine.physical(table)} SET ${assignments.join(", ")} WHERE ${where}`, parameters });
       },
       delete<T extends Table<S>>(name: T, key: Id<S, T>) {
         const table = engine.table(name);
         const parameters: SQLiteValue[] = [];
         const primary = table.primaryKey;
         const where = `${engine.column(table, primary)} = ${engine.bind(table, primary, encode(table, primary, key), parameters)}`;
-        return write(key, { sql: `DELETE FROM ${engine.physical(table)} WHERE ${where}`, parameters });
+        return write(table, key, { sql: `DELETE FROM ${engine.physical(table)} WHERE ${where}`, parameters });
       },
     },
     batch(writes: readonly D1Write[], options?: { requestId?: string }): MutationHandle<void> {
       return new MutationOperation<void>(async () => {
-        if (!writes.length) return;
+        const affected = new Set<string>();
         const statements = writes.map(command => {
-          const statement = commands.get(command);
-          if (!statement) throw new TypeError("D1 write belongs to another database handle");
-          return statement;
+          const prepared = commands.get(command);
+          if (!prepared) throw new TypeError("D1 write belongs to another database handle");
+          affected.add(prepared.table.name);
+          return prepared.statement;
         });
-        statements.push({ sql: `UPDATE ${marker} SET revision = revision + 1 WHERE id = 1` });
+        // Cascades (including set-null) can affect selections on other tables.
+        for (const table of affected) for (const dependent of dependents.get(table) ?? []) affected.add(dependent);
+        if (statements.length) statements.push({ sql: `UPDATE ${marker} SET revision = revision + 1 WHERE id = 1` });
+        const invalidations = statements.length ? [{
+          sql: `INSERT INTO ${markers} (name, revision) SELECT keys.value, meta.revision FROM json_each(?) AS keys, ${marker} AS meta WHERE meta.id=1
+            ON CONFLICT(name) DO UPDATE SET revision=excluded.revision`,
+          parameters: [JSON.stringify([...affected].map(name => engine.physical(engine.table(name))))],
+        }] : [];
         const requestId = options?.requestId;
         if (requestId === undefined) {
-          await storage.batch(statements);
+          if (statements.length) await storage.batch([...statements, ...invalidations]);
           return;
         }
         if (typeof requestId !== "string" || !requestId.length || requestId.length > 512) throw new RangeError("Invalid D1 requestId");
@@ -152,8 +170,9 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
         const digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
         try {
           await storage.batch([
-            { sql: "INSERT INTO _hulla_d1_receipts VALUES (?, ?)", parameters: [requestId, digest] },
+            { sql: "INSERT INTO _hulla_d1_receipts (request_id, digest, created_at) VALUES (?, ?, unixepoch())", parameters: [requestId, digest] },
             ...statements,
+            ...invalidations,
           ]);
         } catch (error) {
           const [receipt] = await storage.execute("SELECT digest FROM _hulla_d1_receipts WHERE request_id = ?", [requestId]);
