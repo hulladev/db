@@ -13,7 +13,7 @@ description = "Compatibility HTTP hosting entry point and native executables for
 keywords = ["database", "postgresql", "reactive"]
 categories = ["database"]
 
-exclude = ["/tests/direct_bridge.rs", "/tests/service.rs", "/tests/managed_host.rs"]
+exclude = ["/tests/direct_bridge.rs", "/tests/service.rs", "/tests/managed_host.rs", "/tests/workloads"]
 
 [features]
 typescript = ["hulladb_postgres/host-typescript", "dep:tokio", "tokio/rt-multi-thread"]

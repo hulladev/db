@@ -1506,6 +1506,19 @@ async fn ticket_http_flow_preserves_terminal_outcomes_across_renewal_and_ack() {
     registry
         .mutation("fail", Create { fail: true }, Policy)
         .unwrap();
+    let options = Options {
+        budgets: HostOptions {
+            database_connections: 3,
+            operation_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(20),
+            credential_check_interval: Duration::from_secs(1),
+            max_inflight_requests: 8,
+            max_subscriptions: 2,
+            max_body_bytes: 65536,
+        },
+        cors_origins: vec![],
+        principal_quotas: None,
+    };
     let host = ManagedHost::connect(
         &url(),
         schema.clone(),
@@ -1514,19 +1527,7 @@ async fn ticket_http_flow_preserves_terminal_outcomes_across_renewal_and_ack() {
             "alice".into(),
             context.clone(),
         )])))),
-        Options {
-            budgets: HostOptions {
-                database_connections: 3,
-                operation_timeout: Duration::from_secs(5),
-                poll_interval: Duration::from_millis(20),
-                credential_check_interval: Duration::from_secs(1),
-                max_inflight_requests: 8,
-                max_subscriptions: 2,
-                max_body_bytes: 65536,
-            },
-            cors_origins: vec![],
-            principal_quotas: None,
-        },
+        options.clone(),
     )
     .await
     .unwrap();
@@ -1646,9 +1647,19 @@ async fn ticket_http_flow_preserves_terminal_outcomes_across_renewal_and_ack() {
         sizes.get::<_, i32>(1),
         sizes.get::<_, i32>(2)
     );
-    // Force retention boundaries, then let the real host worker retire/purge.
+    // A recovering host discovers deadlines set by another process, then wakes
+    // again when the still-retained admission becomes eligible for purge.
     db.execute(&format!("UPDATE \"{}\".tickets SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", schema.namespace()), &[&ticket.parse::<Uuid>().unwrap()]).await.unwrap();
-    db.execute(&format!("UPDATE \"{}\".admissions SET purge_after=clock_timestamp()-interval '1 second',result_until=clock_timestamp()-interval '1 second' WHERE request_id=$1", schema.namespace()), &[&success_id]).await.unwrap();
+    db.execute(&format!("UPDATE \"{}\".admissions SET purge_after=clock_timestamp()+interval '1 second',result_until=clock_timestamp()-interval '1 second' WHERE request_id=$1", schema.namespace()), &[&success_id]).await.unwrap();
+    let recovering = ManagedHost::connect(
+        &url(),
+        schema.clone(),
+        Registry::new(),
+        Arc::new(Credentials(Mutex::new(HashMap::new()))),
+        options,
+    )
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let count: i64 = db
@@ -1680,9 +1691,13 @@ async fn ticket_http_flow_preserves_terminal_outcomes_across_renewal_and_ack() {
         "ticket_expired"
     );
     assert_eq!(store.scope_usage(context.scope).await.unwrap().rows, 1);
+    recovering.stop();
     host.stop();
     db.batch_execute(&format!("DROP SCHEMA \"{}\" CASCADE", schema.namespace()))
         .await
         .unwrap();
     connection.abort();
 }
+
+#[path = "workloads/application.rs"]
+mod application_workloads;
