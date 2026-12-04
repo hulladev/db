@@ -37,6 +37,13 @@ export default {
       await d1.initialize(options);
       return new Response("initialized");
     }
+    if (path === "/live-budget") {
+      const limited = await d1({ ...options, liveCallLimit: 1 });
+      await limited.live(q => q.select("notes"));
+      try { await limited.live(q => q.select("notes")); }
+      catch (error) { return Response.json({ code: (error as { code?: string }).code }); }
+      return Response.json({ code: "unexpected_success" });
+    }
     const db = await d1(options);
     if (path === "/list") return Response.json({
       revision: await db.revision(),

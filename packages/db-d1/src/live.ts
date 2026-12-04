@@ -79,7 +79,6 @@ export function liveQueries<S extends SchemaDefinition>(
     for (const [name, value] of [["pollIntervalMs", intervalMs], ["maxDurationMs", maxDurationMs]] as const) {
       if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) throw new RangeError(`${name} must be a positive timer interval`);
     }
-    let observer: Observer | undefined;
     async function snapshot(observed?: Observer) {
       let revision: Head | undefined;
       let target: string | undefined;
@@ -87,8 +86,7 @@ export function liveQueries<S extends SchemaDefinition>(
         async execute(sql, parameters = []) {
           if (revision !== undefined) throw new TypeError("A live query must select one result set");
           if (observed && !observers.has(observed)) throw reconnect();
-          if (observed || observer) consume();
-          else calls++;
+          consume();
           const [marker, rows] = await storage.batch([head, { sql, parameters }]);
           revision = readHead(marker?.[0]);
           if (!rows) throw new Error("Missing D1 query snapshot");
@@ -138,7 +136,6 @@ export function liveQueries<S extends SchemaDefinition>(
         queueMicrotask(() => { if (subscribed) current.fail(reconnect()); });
         return () => { subscribed = false; };
       }
-      observer = current;
       observers.add(current);
       void refresh(opening).finally(() => {
         current.due = nextDue(intervalMs);
@@ -147,7 +144,6 @@ export function liveQueries<S extends SchemaDefinition>(
       schedule();
       return () => {
         observers.delete(current);
-        if (observer === current) observer = undefined;
         schedule();
       };
     });

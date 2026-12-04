@@ -38,6 +38,7 @@ test("D1 mutations commit atomically, deduplicate retries and refresh live queri
   assert.equal((await call("/init")).status, 200);
   assert.deepEqual((await Promise.all([call("/empty"), call("/empty")])).map(r => r.status), [200, 200]);
   assert.equal((await call("/empty-conflict")).status, 409);
+  assert.deepEqual(await (await call("/live-budget")).json(), { code: "live_reconnect" });
   const receipt = await (await call("/receipt")).json();
   assert.ok(Math.abs(receipt.created_at - Date.now() / 1000) < 10);
   assert.deepEqual(await (await call("/list")).json(), { revision: "0", prices: [] });
