@@ -19,8 +19,12 @@ pub struct HostStats {
     pub operation_deadlines: u64,
     pub unknown_outcomes: u64,
     pub expired_receipts: u64,
-    /// Failed/timed-out bounded cleanup batches; a later tick retries safely.
+    /// Bounded admission cleanup batches started by this host.
+    pub admission_cleanup_passes: u64,
+    /// Failed/timed-out scheduled cleanup runs; a later pass retries safely.
     pub admission_cleanup_failures: u64,
+    /// Database revision checks shared by subscription groups in a scope.
+    pub subscription_head_checks: u64,
     pub subscription_refreshes: u64,
     pub coalesced_refreshes: u64,
     pub unchanged_refreshes: u64,
@@ -48,7 +52,9 @@ pub(super) struct Metrics {
     pub operation_deadlines: AtomicU64,
     pub unknown_outcomes: AtomicU64,
     pub expired_receipts: AtomicU64,
+    pub admission_cleanup_passes: AtomicU64,
     pub admission_cleanup_failures: AtomicU64,
+    pub subscription_head_checks: AtomicU64,
     pub subscription_refreshes: AtomicU64,
     pub coalesced_refreshes: AtomicU64,
     pub unchanged_refreshes: AtomicU64,

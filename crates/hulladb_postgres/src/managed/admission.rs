@@ -504,6 +504,16 @@ impl ManagedStore {
         Ok(())
     }
     pub async fn cleanup_admissions(&mut self, limit: u32) -> Result<AdmissionCleanup, Error> {
+        self.cleanup_admission_batch(limit, false)
+            .await
+            .map(|(batch, _)| batch)
+    }
+
+    pub(crate) async fn cleanup_admission_batch(
+        &mut self,
+        limit: u32,
+        schedule: bool,
+    ) -> Result<(AdmissionCleanup, Option<std::time::Duration>), Error> {
         self.require_initialized()?;
         if !(1..=1000).contains(&limit) {
             return Err(Error::InvalidInput("cleanup limit must be 1..1000".into()));
@@ -518,7 +528,7 @@ impl ManagedStore {
                 &format!(
                     "WITH selected AS MATERIALIZED (
                 SELECT scope,principal,request_id FROM {admissions}
-                 WHERE status='success' AND result_until<=clock_timestamp()
+                 WHERE status='success' AND result_until<=statement_timestamp()
                  ORDER BY result_until LIMIT $1 FOR UPDATE SKIP LOCKED
             ), compacted AS (
                 UPDATE {receipts} r
@@ -537,8 +547,8 @@ impl ManagedStore {
                 &format!(
                     "WITH s AS(SELECT id
                 FROM {tickets}
-                WHERE expires_at<=clock_timestamp()
-                LIMIT $1
+                WHERE expires_at<=statement_timestamp()
+                ORDER BY expires_at LIMIT $1
                 FOR UPDATE SKIP LOCKED) DELETE
                 FROM {tickets} t USING s
                 WHERE t.id=s.id"
@@ -548,8 +558,8 @@ impl ManagedStore {
             .await?;
         let failed_requests=tx.execute(&format!("WITH s AS(SELECT scope, principal, request_id
                 FROM {admissions}
-                WHERE status='pending' AND work_until<=clock_timestamp()
-                LIMIT $1
+                WHERE status='pending' AND work_until<=statement_timestamp()
+                ORDER BY work_until LIMIT $1
                 FOR UPDATE SKIP LOCKED)
                 UPDATE {admissions} a
                 SET status='failure', failure='execution_limit',
@@ -557,41 +567,62 @@ impl ManagedStore {
                     purge_after=GREATEST(purge_after,
                       clock_timestamp()+(confirmation_ms+grace_ms)*interval '1 millisecond')
                 FROM s WHERE(a.scope, a.principal, a.request_id)=(s.scope, s.principal, s.request_id)"),&[&limit]).await?;
-        let rows = tx
-            .query(
+        let purged_requests = tx
+            .execute(
                 &format!(
-                    "SELECT scope, principal, request_id
-                FROM {admissions} a
-                WHERE status<>'pending' AND purge_after<=clock_timestamp()
-                AND NOT EXISTS(SELECT 1
-                FROM {tickets} t
-                WHERE t.id=a.ticket)
-                LIMIT $1
-                FOR UPDATE SKIP LOCKED"
+                    "WITH selected AS MATERIALIZED (
+                        SELECT scope, principal, request_id FROM {admissions} a
+                        WHERE status<>'pending' AND purge_after<=statement_timestamp()
+                          AND NOT EXISTS(SELECT 1 FROM {tickets} t WHERE t.id=a.ticket)
+                        ORDER BY purge_after LIMIT $1 FOR UPDATE SKIP LOCKED
+                    ), purged_receipts AS (
+                        DELETE FROM {receipts} r USING selected s
+                        WHERE (r.scope,r.principal,r.request_id)=(s.scope,s.principal,s.request_id)
+                    )
+                    DELETE FROM {admissions} a USING selected s
+                    WHERE (a.scope,a.principal,a.request_id)=(s.scope,s.principal,s.request_id)"
                 ),
                 &[&limit],
             )
             .await?;
-        for row in &rows {
-            let scope: Uuid = row.get(0);
-            let principal: Uuid = row.get(1);
-            let request: Uuid = row.get(2);
-            for relation in [&receipts, &admissions] {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {relation} WHERE scope=$1 AND principal=$2 AND request_id=$3"
-                    ),
-                    &[&scope, &principal, &request],
-                )
-                .await?;
-            }
-        }
-        tx.commit().await?;
-        Ok(AdmissionCleanup {
+        let batch = AdmissionCleanup {
             retired_tickets,
             compacted_results,
             failed_requests,
-            purged_requests: rows.len() as u64,
-        })
+            purged_requests,
+        };
+        let next = if schedule
+            && [
+                retired_tickets,
+                compacted_results,
+                failed_requests,
+                purged_requests,
+            ]
+            .into_iter()
+            .all(|count| count < limit as u64)
+        {
+            // Each MIN can read the start of its expiry index. An overdue
+            // locked/blocked row returns zero and gets another bounded attempt.
+            let millis: Option<i64> = tx
+                .query_one(
+                    &format!(
+                        "SELECT CEIL(EXTRACT(EPOCH FROM (LEAST(
+                         (SELECT min(expires_at) FROM {tickets}),
+                         (SELECT min(work_until) FROM {admissions} WHERE status='pending'),
+                         (SELECT min(result_until) FROM {admissions}
+                            WHERE status='success' AND result_until IS NOT NULL),
+                         (SELECT min(purge_after) FROM {admissions} WHERE status<>'pending')
+                     )-statement_timestamp())) * 1000)::bigint"
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            millis.map(|value| std::time::Duration::from_millis(value.max(0) as u64))
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok((batch, next))
     }
 }

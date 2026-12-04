@@ -737,16 +737,27 @@ async fn shared_subscriptions_coalesce_refreshes_preserve_identity_and_recheck_e
         6,
         "scope, principal, claims and arguments must partition shared work"
     );
+    let mut bob_events = managed_watch(&router, "bob", source, json!({})).await;
+    assert_eq!(
+        bob_events.snapshot().await["round"]["results"][0]["result"]["identity"],
+        "bob"
+    );
     let before_policy = policy_calls.load(Ordering::SeqCst);
-    // Drive two idle consumers through several query and credential ticks.
-    let (idle_a, idle_b) = tokio::join!(
+    let before_heads = host.stats().subscription_head_checks;
+    // Drive two authorization-isolated groups in the same scope through
+    // several idle recovery ticks. They should share the database head reads.
+    let (idle_a, idle_b, idle_bob) = tokio::join!(
         tokio::time::timeout(Duration::from_millis(350), first.next()),
         tokio::time::timeout(Duration::from_millis(350), second.next()),
+        tokio::time::timeout(Duration::from_millis(350), bob_events.next()),
     );
-    assert!(idle_a.is_err() && idle_b.is_err());
+    assert!(idle_a.is_err() && idle_b.is_err() && idle_bob.is_err());
+    let head_checks = host.stats().subscription_head_checks - before_heads;
+    assert!((1..=3).contains(&head_checks), "head checks: {head_checks}");
+    drop(bob_events);
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        6,
+        7,
         "unchanged heads do not retry handlers"
     );
     let refreshes = policy_calls.load(Ordering::SeqCst) - before_policy;

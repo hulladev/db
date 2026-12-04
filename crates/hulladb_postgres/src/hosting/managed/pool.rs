@@ -13,6 +13,7 @@ pub(super) struct Pool {
     capacity: usize,
     waiting: AtomicUsize,
     reconnects: AtomicU64,
+    replacements: AtomicUsize,
 }
 pub(super) enum PoolError {
     Closed,
@@ -37,20 +38,17 @@ impl Pool {
         schema: ManagedSchema,
         capacity: usize,
     ) -> Result<Arc<Self>, Error> {
-        let mut idle = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            let mut store = ManagedStore::connect(url, schema.clone()).await?;
-            store.verify().await?;
-            idle.push(store);
-        }
+        let mut store = ManagedStore::connect(url, schema.clone()).await?;
+        store.verify().await?;
         Ok(Arc::new(Self {
             url: url.into(),
             schema,
-            idle: Mutex::new(idle),
+            idle: Mutex::new(vec![store]),
             slots: Arc::new(Semaphore::new(capacity)),
             capacity,
             waiting: AtomicUsize::new(0),
             reconnects: AtomicU64::new(0),
+            replacements: AtomicUsize::new(0),
         }))
     }
     pub async fn get(self: &Arc<Self>) -> Result<Lease, PoolError> {
@@ -66,10 +64,26 @@ impl Pool {
         let stored = self.idle.lock().expect("pool lock poisoned").pop();
         let store = match stored {
             Some(store) if !store.is_closed() => store,
-            _ => {
-                super::metrics::increment(&self.reconnects, 1);
+            stored => {
+                if stored.is_some() {
+                    self.replacements.fetch_add(1, Ordering::Relaxed);
+                }
+                let replacement = self
+                    .replacements
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .ok()
+                    .map(|_| Replacement {
+                        pool: self,
+                        needed: true,
+                    });
+                if replacement.is_some() {
+                    super::metrics::increment(&self.reconnects, 1);
+                }
                 let mut store = ManagedStore::connect(&self.url, self.schema.clone()).await?;
                 store.verify().await?;
+                if let Some(mut replacement) = replacement {
+                    replacement.needed = false;
+                }
                 store
             }
         };
@@ -117,15 +131,28 @@ impl std::ops::DerefMut for Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(store) = self
-            .store
-            .take()
-            .filter(|s| self.reusable && !s.is_closed())
-        {
-            let mut idle = self.pool.idle.lock().expect("pool lock poisoned");
-            if !self.pool.slots.is_closed() {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let mut idle = self.pool.idle.lock().expect("pool lock poisoned");
+        if !self.pool.slots.is_closed() {
+            if self.reusable && !store.is_closed() {
                 idle.push(store);
+            } else {
+                self.pool.replacements.fetch_add(1, Ordering::Relaxed);
             }
+        }
+    }
+}
+
+struct Replacement<'a> {
+    pool: &'a Pool,
+    needed: bool,
+}
+impl Drop for Replacement<'_> {
+    fn drop(&mut self) {
+        if self.needed {
+            self.pool.replacements.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
