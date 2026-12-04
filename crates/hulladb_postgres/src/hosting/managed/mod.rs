@@ -11,8 +11,11 @@ pub use quotas::PrincipalQuotas;
 
 use crate::hosting::{AuthenticationError, HostOptions};
 use crate::managed::{Context, ManagedSchema, Registry};
-use std::{future::Future, pin::Pin, sync::Arc};
-use tokio::sync::{Semaphore, watch};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::{Instant, sleep_until},
+};
 
 /// Original request headers supplied to the trusted application verifier.
 /// Cookies, bearer tokens and custom credential schemes remain application-owned.
@@ -49,9 +52,24 @@ pub(super) struct HostState<I> {
     requests: Arc<Semaphore>,
     streams: Arc<Semaphore>,
     stopped: watch::Sender<bool>,
+    cleanup_deadline: watch::Sender<Option<Instant>>,
     quotas: Option<Arc<quotas::Gate>>,
     subscriptions: subscriptions::Subscriptions<I>,
+    scope_signals: subscriptions::ScopeSignals,
     metrics: metrics::Metrics,
+}
+
+impl<I> HostState<I> {
+    fn schedule_cleanup(&self, deadline: Instant) {
+        self.cleanup_deadline.send_if_modified(|next| {
+            if next.is_none_or(|current| deadline < current) {
+                *next = Some(deadline);
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 /// Keep the owner alive while serving its router. Drop/stop retires open streams.
@@ -95,32 +113,51 @@ impl<I: Clone + Send + Sync + 'static> ManagedHost<I> {
             options,
             pool,
             stopped,
+            cleanup_deadline: watch::Sender::new(None),
             subscriptions: subscriptions::Subscriptions::default(),
+            scope_signals: subscriptions::ScopeSignals::default(),
             metrics: metrics::Metrics::default(),
         });
         let weak = Arc::downgrade(&state);
         let mut stopped = state.stopped.subscribe();
+        let mut deadline = state.cleanup_deadline.subscribe();
         let cleanup = tokio::spawn(async move {
-            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            const RECOVERY: Duration = Duration::from_secs(15 * 60);
+            const RETRY: Duration = Duration::from_secs(1);
+            let mut next = Instant::now();
             loop {
                 tokio::select! {
                     _ = stopped.changed() => break,
-                    _ = ticks.tick() => {}
+                    _ = sleep_until(next) => {}
+                    Ok(()) = deadline.changed() => {
+                        if let Some(deadline) = *deadline.borrow_and_update() {
+                            next = next.min(deadline);
+                        }
+                        continue;
+                    }
                 }
                 let Some(state) = weak.upgrade() else { break };
                 if *stopped.borrow() {
                     break;
                 }
+                state.cleanup_deadline.send_if_modified(|next| {
+                    if next.is_some_and(|deadline| deadline <= Instant::now()) {
+                        *next = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 let cleanup = async {
                     loop {
                         // Release the pool slot between bounded batches so a
                         // backlog cannot monopolize foreground connections.
-                        let batch = state
+                        metrics::increment(&state.metrics.admission_cleanup_passes, 1);
+                        let (batch, next) = state
                             .pool
                             .get()
                             .await?
-                            .cleanup_admissions(100)
+                            .cleanup_admission_batch(100, true)
                             .await
                             .map_err(pool::PoolError::from)?;
                         if [
@@ -132,7 +169,7 @@ impl<I: Clone + Send + Sync + 'static> ManagedHost<I> {
                         .into_iter()
                         .all(|count| count < 100)
                         {
-                            return Ok::<(), pool::PoolError>(());
+                            return Ok::<_, pool::PoolError>(next);
                         }
                         tokio::task::yield_now().await;
                     }
@@ -140,8 +177,16 @@ impl<I: Clone + Send + Sync + 'static> ManagedHost<I> {
                 tokio::select! {
                     _ = stopped.changed() => break,
                     result = tokio::time::timeout(state.options.budgets.operation_timeout, cleanup) => {
-                        if !matches!(result, Ok(Ok(_))) {
-                            metrics::increment(&state.metrics.admission_cleanup_failures, 1);
+                        let delay = match result {
+                            Ok(Ok(next)) => next.unwrap_or(RECOVERY).clamp(RETRY, RECOVERY),
+                            _ => {
+                                metrics::increment(&state.metrics.admission_cleanup_failures, 1);
+                                RETRY
+                            }
+                        };
+                        next = Instant::now() + delay;
+                        if let Some(deadline) = *deadline.borrow_and_update() {
+                            next = next.min(deadline);
                         }
                     }
                 }
@@ -220,10 +265,20 @@ impl<I> ManagedHost<I> {
                 .load(Ordering::Relaxed),
             unknown_outcomes: self.state.metrics.unknown_outcomes.load(Ordering::Relaxed),
             expired_receipts: self.state.metrics.expired_receipts.load(Ordering::Relaxed),
+            admission_cleanup_passes: self
+                .state
+                .metrics
+                .admission_cleanup_passes
+                .load(Ordering::Relaxed),
             admission_cleanup_failures: self
                 .state
                 .metrics
                 .admission_cleanup_failures
+                .load(Ordering::Relaxed),
+            subscription_head_checks: self
+                .state
+                .metrics
+                .subscription_head_checks
                 .load(Ordering::Relaxed),
             subscription_refreshes: self
                 .state
