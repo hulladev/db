@@ -145,3 +145,22 @@ test("Wrangler migration SQL preserves rows, keys, foreign keys, 64-bit defaults
   assert.deepEqual(await (await call("/read")).json(), current);
   assert.equal((await call("/destructive")).status, 409);
 });
+
+test("an in-flight Worker cannot read, write, or recover receipts through a reordered schema", { timeout: 10000 }, async t => {
+  const { mf, call } = await setupWorker(t, "tests/schema-fence.ts");
+  await call("/init");
+  const db = await mf.getD1Database("DB");
+  // Existing development databases already have application rows and durable receipts.
+  await db.batch([db.prepare("DROP TRIGGER _hulla_d1_contract_changed"), db.prepare("DELETE FROM _hulla_d1_table_revisions WHERE name='$schema'")]);
+  assert.equal((await call("/init")).status, 200);
+  const stream = (await call("/watch")).body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    assert.match((await stream.read()).value, /"title":"original"/);
+    const results = await (await call("/migrate")).json();
+    assert.deepEqual(results, Object.fromEntries(["write", "withReceipt", "replay", "emptyReceipt", "empty", "read", "live", "revision"].map(key => [key, "schema_mismatch"])));
+    assert.equal((await stream.read()).value, "event: schema-mismatch\ndata: null\n\n");
+    assert.equal((await stream.read()).done, true);
+    assert.deepEqual(await (await call("/current")).json(), { rows: [{ sku: "a", title: "original", category: "game" }], revision: "2" });
+    assert.deepEqual((await db.prepare("SELECT request_id FROM _hulla_d1_receipts").all()).results, [{ request_id: "seed" }]);
+  } finally { await stream.cancel(); }
+});

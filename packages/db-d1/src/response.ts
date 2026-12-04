@@ -27,7 +27,7 @@ export async function liveResponse<T>(request: Request, options: LiveResponseOpt
   let latest: { data: ReadonlyResult<T> } | undefined;
   let checking = false;
 
-  function stop(event?: "access-revoked" | "query-error", cancelled = false) {
+  function stop(event?: "access-revoked" | "query-error" | "schema-mismatch", cancelled = false) {
     if (subscription.signal.aborted) return;
     subscription.abort();
     request.signal.removeEventListener("abort", abort);
@@ -74,6 +74,7 @@ export async function liveResponse<T>(request: Request, options: LiveResponseOpt
           } else if (state.status === "error") {
             const error = state.error;
             if (typeof error === "object" && error !== null && "code" in error && error.code === "live_reconnect") stop();
+            else if (typeof error === "object" && error !== null && "code" in error && error.code === "schema_mismatch") stop("schema-mismatch");
             else stop("query-error");
           }
         }, { signal: subscription.signal });

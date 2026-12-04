@@ -1,10 +1,12 @@
+import { schemaMismatch, type schemaGuard } from "./schema-guard.ts";
 import type { DatabaseOperation, QueryHandle, ReadDatabase, SchemaDefinition } from "@hulla/db";
 import { DatabaseError, QueryOperation, readonlyResult, transactionDatabase } from "@hulla/db/internal/engine";
 import { SQLiteEngine, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
 
 type Head = { revision: string; tables: Record<string, string> };
 function readHead(row: SQLiteRecord | undefined): Head {
-  if (typeof row?.revision !== "string" || typeof row.tables !== "string") throw new Error("Missing D1 query snapshot");
+  if (!row) throw schemaMismatch();
+  if (typeof row.revision !== "string" || typeof row.tables !== "string") throw new Error("Missing D1 query snapshot");
   return { revision: row.revision, tables: JSON.parse(row.tables) as Head["tables"] };
 }
 function budgetError(error: unknown) {
@@ -21,25 +23,29 @@ type Observer = {
 };
 
 export function liveQueries<S extends SchemaDefinition>(
-  schema: S, storage: SQLiteBatchExecutor, head: SQLiteStatement, callLimit: number,
+  schema: S,
+  storage: Pick<SQLiteBatchExecutor, "execute"> & { batch: ReturnType<typeof schemaGuard>["checkedBatch"] },
+  head: SQLiteStatement,
+  callLimit: number,
 ) {
   const observers = new Set<Observer>();
   const started = Date.now();
   const nextDue = (intervalMs: number) => started + (Math.floor((Date.now() - started) / intervalMs) + 1) * intervalMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let polling = false;
-  let exhausted = false;
+  let terminal: DatabaseError | undefined;
   let calls = 0;
   function retire(observer: Observer, error: unknown) {
     observers.delete(observer);
     observer.fail(error);
   }
-  function finish() {
-    exhausted = true;
-    for (const observer of observers) retire(observer, reconnect());
+  function finish(error = reconnect()) {
+    terminal = error;
+    for (const observer of observers) retire(observer, error);
   }
   function consume() {
-    if (exhausted || calls >= callLimit) {
+    if (terminal) throw terminal;
+    if (calls >= callLimit) {
       finish();
       throw reconnect();
     }
@@ -60,11 +66,12 @@ export function liveQueries<S extends SchemaDefinition>(
     schedule();
     try {
       consume();
-      const [row] = await storage.execute(head.sql);
+      const [row] = await storage.execute(head.sql, head.parameters);
       const current = readHead(row);
       await Promise.all(due.map(observer => observers.has(observer) ? observer.poll(current) : undefined));
     } catch (error) {
-      if (budgetError(error)) finish();
+      if (error instanceof DatabaseError && error.code === "schema_mismatch") finish(error);
+      else if (budgetError(error)) finish();
       else for (const observer of due) if (observers.has(observer)) observer.fail(error);
     } finally {
       for (const observer of due) observer.due = nextDue(observer.intervalMs);
@@ -87,7 +94,7 @@ export function liveQueries<S extends SchemaDefinition>(
           if (revision !== undefined) throw new TypeError("A live query must select one result set");
           if (observed && !observers.has(observed)) throw reconnect();
           consume();
-          const [marker, rows] = await storage.batch([head, { sql, parameters }]);
+          const [marker, rows] = await storage.batch([head, { sql, parameters }], consume);
           revision = readHead(marker?.[0]);
           if (!rows) throw new Error("Missing D1 query snapshot");
           return rows;
@@ -127,13 +134,14 @@ export function liveQueries<S extends SchemaDefinition>(
             listener({ status: "success", data: readonlyResult(result.data), isStale: false, isOptimistic: false });
           }
         } catch (error) {
-          if (budgetError(error)) finish();
+          if (error instanceof DatabaseError && error.code === "schema_mismatch") finish(error);
+          else if (budgetError(error)) finish();
           else if (observers.has(current)) current.fail(error);
         }
       }
-      if (exhausted || (!opening && calls >= callLimit)) {
+      if (terminal || (!opening && calls >= callLimit)) {
         let subscribed = true;
-        queueMicrotask(() => { if (subscribed) current.fail(reconnect()); });
+        queueMicrotask(() => { if (subscribed) current.fail(terminal ?? reconnect()); });
         return () => { subscribed = false; };
       }
       observers.add(current);

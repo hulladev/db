@@ -1,3 +1,4 @@
+import { generation, installGuard, schemaGuard, schemaMismatch } from "./schema-guard.ts";
 import { authoritative, initialStatements, migration } from "./migration.ts";
 import { liveQueries } from "./live.ts";
 import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, SchemaDefinition } from "@hulla/db";
@@ -6,7 +7,7 @@ import {
   type CompiledTable,
 } from "@hulla/db/internal/engine";
 import {
-  SQLiteEngine, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
+  SQLiteEngine, SQLiteLayout, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
 } from "@hulla/db-sqlite/internal/statements";
 
 /** Structural subset shared by Cloudflare's D1Database and D1DatabaseSession. */
@@ -60,19 +61,28 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
   authoritative(schema);
   if (!Number.isSafeInteger(liveCallLimit) || liveCallLimit < 1) throw new RangeError("liveCallLimit must be a positive integer");
   const storage = executor(binding);
-  const engine = new SQLiteEngine(storage, schema);
+  const layout = new SQLiteLayout(schema);
   const marker = "_hulla_d1_meta";
   const exists = async () => (await storage.execute("SELECT name FROM sqlite_schema WHERE name = ?", [marker])).length > 0;
   if (initialize && !await exists()) {
     try {
-      await storage.batch(initialStatements(engine));
+      await storage.batch(initialStatements(layout));
     } catch (error) {
       // A concurrent initializer can win the whole DDL batch.
       if (!await exists()) throw error;
     }
   }
-  const [meta] = await storage.execute(`SELECT contract FROM ${marker} WHERE id = 1`);
-  if (meta?.contract !== engine.contract) throw new DatabaseError({ code: "schema_mismatch", message: "D1 schema differs from the application contract" });
+  const inspect = () => storage.execute(`SELECT contract, CAST(${generation} AS TEXT) AS epoch FROM ${marker} WHERE id=1`);
+  let [meta] = await inspect();
+  if (meta?.contract !== layout.contract) throw schemaMismatch();
+  if (initialize && meta.epoch === null) {
+    await storage.batch(installGuard);
+    [meta] = await inspect();
+    if (meta?.contract !== layout.contract) throw schemaMismatch();
+  }
+  if (typeof meta.epoch !== "string") throw new Error("Run d1.initialize to install the D1 schema guard");
+  const guard = schemaGuard(storage, meta.epoch);
+  const engine = new SQLiteEngine({ execute: (sql, parameters) => guard.read({ sql, parameters: parameters ?? [] }) }, schema);
   const markers = "_hulla_d1_table_revisions";
   // Bind a receipt to logical field names and wire values, which survive physical column renames.
   type Command = { table: CompiledTable; statement: SQLiteStatement; method: string; fields: (string | undefined)[] };
@@ -105,9 +115,14 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
       Object.keys(table.fields).map(field => field === table.primaryKey || Object.hasOwn(input, field) ? field : undefined));
   }
   const read = transactionDatabase(schema, false, operation => engine.operation(operation)) as ReadDatabase<S>;
-  const head = { sql: `SELECT CAST(revision AS TEXT) AS revision FROM ${marker} WHERE id = 1` };
-  const watch = liveQueries(schema, storage, { sql: `SELECT CAST(revision AS TEXT) AS revision,
-    (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${markers}) AS tables FROM ${marker} WHERE id=1` }, liveCallLimit);
+  const head = { sql: `SELECT CAST(revision AS TEXT) AS revision FROM ${marker} WHERE id = 1 AND ${guard.predicate}`, parameters: guard.parameters };
+  async function revision() {
+    const [row] = await storage.execute(head.sql, head.parameters);
+    if (typeof row?.revision !== "string") throw schemaMismatch();
+    return row.revision;
+  }
+  const watch = liveQueries(schema, { execute: storage.execute, batch: guard.checkedBatch }, { sql: `SELECT CAST(revision AS TEXT) AS revision,
+    (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${markers}) AS tables FROM ${marker} WHERE id=1 AND ${guard.predicate}`, parameters: guard.parameters }, liveCallLimit);
   return {
     select: read.select,
     live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
@@ -161,31 +176,29 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
         }] : [];
         const requestId = options?.requestId;
         if (requestId === undefined) {
-          if (statements.length) await storage.batch([...statements, ...invalidations]);
+          if (statements.length) await guard.write([...statements, ...invalidations]);
+          else await revision();
           return;
         }
         if (typeof requestId !== "string" || !requestId.length || requestId.length > 512) throw new RangeError("Invalid D1 requestId");
         const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
         const digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
         try {
-          await storage.batch([
+          await guard.write([
             { sql: "INSERT INTO _hulla_d1_receipts (request_id, digest, created_at) VALUES (?, ?, unixepoch())", parameters: [requestId, digest] },
             ...statements,
             ...invalidations,
           ]);
         } catch (error) {
-          const [receipt] = await storage.execute("SELECT digest FROM _hulla_d1_receipts WHERE request_id = ?", [requestId]);
+          if (error instanceof DatabaseError && error.code === "schema_mismatch") throw error;
+          const [receipt] = await guard.read({ sql: "SELECT digest FROM _hulla_d1_receipts WHERE request_id = ?", parameters: [requestId] });
           if (!receipt) throw error;
           if (receipt.digest !== digest) throw new DatabaseError({ code: "request_conflict", message: "D1 requestId was already used for a different batch" });
         }
       });
     },
     /** Durable invalidation cursor for writes committed through this provider. */
-    async revision(): Promise<string> {
-      const [row] = await storage.execute(head.sql);
-      if (typeof row?.revision !== "string") throw new Error("Missing D1 revision");
-      return row.revision;
-    },
+    revision,
   };
 }
 

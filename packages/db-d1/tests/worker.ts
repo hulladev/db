@@ -16,11 +16,14 @@ export default {
     const binding = {
       prepare(sql: string) {
         const statement = env.DB.prepare(sql);
-        if (sql.includes("json_group_object")) return {
-          bind: statement.bind.bind(statement),
-          async all() { polls++; return statement.all(); },
-          statement,
-        };
+        if (sql.includes("json_group_object")) {
+          const wrap = (prepared: typeof statement) => ({
+            bind: (...values: unknown[]): unknown => wrap(prepared.bind(...values)),
+            async all() { polls++; return prepared.all(); },
+            statement: prepared,
+          });
+          return wrap(statement);
+        }
         return statement;
       },
       batch(statements: ReturnType<typeof env.DB.prepare>[]) {

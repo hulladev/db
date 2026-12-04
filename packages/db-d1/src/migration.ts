@@ -1,3 +1,4 @@
+import { installGuard } from "./schema-guard.ts";
 import { replicaSources, schemaDescriptor, type SchemaDefinition } from "@hulla/db/internal/engine";
 import { SQLiteLayout, type SQLiteStatement, type SQLiteValue } from "@hulla/db-sqlite/internal/statements";
 
@@ -18,6 +19,7 @@ export function initialStatements(layout: SQLiteLayout): SQLiteStatement[] {
     { sql: "INSERT INTO _hulla_d1_meta VALUES (1, ?, 0)", parameters: [layout.contract] },
     { sql: "CREATE TABLE _hulla_d1_receipts (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT" },
     { sql: "CREATE TABLE _hulla_d1_table_revisions (name TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT" },
+    ...installGuard,
     ...Array.from(layout.schemaStatements(), sql => ({ sql })),
   ];
 }
@@ -41,6 +43,7 @@ function additions(previous: SchemaDefinition, schema: SchemaDefinition, layout:
   if (before.contract === layout.contract) return [];
   // Fail the whole Wrangler migration if the installed contract is missing or different.
   const statements = [`INSERT INTO _hulla_d1_meta (id, contract, revision) SELECT 0, '', 0 WHERE NOT EXISTS (SELECT 1 FROM _hulla_d1_meta WHERE id=1 AND contract=${literal(before.contract)})`];
+  statements.push(...installGuard.map(statement => statement.sql));
   // Resolve all existing column positions before installing new references to them.
   const columnsAndIndexes: string[] = [];
   for (const [i, source] of old.tables.entries()) {
