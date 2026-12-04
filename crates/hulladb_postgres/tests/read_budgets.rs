@@ -92,6 +92,30 @@ async fn fetched_budgets_accumulate_and_caught_returning_errors_cannot_commit() 
         .unwrap()
         .get(0);
     assert_eq!(changed, 0);
+    store
+        .direct_transaction(scope, true, |read, write| {
+            Box::pin(async move {
+                use hulladb_postgres::managed::{WriteExpression, WriteValues};
+                read.set_read_limits(1, 1024)?;
+                let write = write.unwrap();
+                let patch = WriteValues::from([(
+                    "body".into(),
+                    WriteExpression::Value {
+                        value: "edited".into(),
+                    },
+                )]);
+                assert_eq!(write.update_where_count("items", &[], patch).await?, 100);
+                let page = read
+                    .select_where_offset("items", &[], Some(1), &[], Some(&["id".into()]), 99)
+                    .await?;
+                assert_eq!(page[0].values["id"], Value::Int64(100));
+                assert_eq!(write.delete_where_count("items", &[]).await?, 100);
+                assert_eq!(read.read_usage()?.0, 1);
+                Ok(((), true))
+            })
+        })
+        .await
+        .unwrap();
     client
         .batch_execute(&format!("DROP SCHEMA \"{}\" CASCADE", schema.namespace()))
         .await

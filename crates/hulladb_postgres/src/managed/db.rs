@@ -186,7 +186,8 @@ impl<'a> ReadDb<'a> {
             .await
     }
 
-    pub(super) async fn select_where_offset(
+    /// Apply a deterministic offset in SQL before decoding or charging fetched rows.
+    pub async fn select_where_offset(
         &self,
         table: &str,
         filters: &[super::Predicate],
@@ -601,7 +602,26 @@ impl<'a, I: Send + Sync + 'static> WriteDb<'a, I> {
         self.returning(statement, projection).await
     }
 
-    pub(super) async fn affected_rows(
+    /// Update matching rows and return the PostgreSQL command count without fetching rows.
+    pub async fn update_where_count(
+        &self,
+        table: &str,
+        filters: &[super::Predicate],
+        values: super::WriteValues,
+    ) -> Result<u64, Error> {
+        self.affected_rows(table, filters, Some(values)).await
+    }
+
+    /// Delete matching rows and return the number directly deleted.
+    pub async fn delete_where_count(
+        &self,
+        table: &str,
+        filters: &[super::Predicate],
+    ) -> Result<u64, Error> {
+        self.affected_rows(table, filters, None).await
+    }
+
+    async fn affected_rows(
         &self,
         table: &str,
         filters: &[super::Predicate],

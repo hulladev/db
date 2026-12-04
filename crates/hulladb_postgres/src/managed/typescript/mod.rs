@@ -549,7 +549,10 @@ async fn count_result<I: Send + Sync + 'static>(
             "affected row counts cannot include a returning projection".into(),
         ));
     }
-    let count = write.affected_rows(table, filters, update).await?;
+    let count = match update {
+        Some(values) => write.update_where_count(table, filters, values).await?,
+        None => write.delete_where_count(table, filters).await?,
+    };
     if count > 9_007_199_254_740_991 {
         return Err(Error::InvalidInput(
             "affected row count exceeds the safe integer range".into(),
