@@ -99,8 +99,7 @@ Replica binding and conflict resolution stay at the device boundary. See the
 Open the D1 adapter once per request with the native binding. Pass a static
 catalogue and the request's verified identity for [named statements](../packages/db-d1/README.md#named-queries-and-mutations).
 The common contract is a synchronous handler returning one typed builder and an
-awaited result. The D1 binding executes a guarded statement or an explicit
-prepared batch. Choose an interactive adapter for a handler that needs to read,
+awaited result. A builder can represent a guarded statement or an ordered batch. Choose an interactive adapter for a handler that needs to read,
 branch in JavaScript and write within one transaction.
 
 ## From typed operations to storage
@@ -109,7 +108,7 @@ The [builder](../packages/db/src/database.ts) encodes values and emits a [discri
 
 ```mermaid
 flowchart TD
-  A[Direct call or named handler] --> B[Typed operation]
+  A[Direct call or named handler] --> B[Typed statement or ordered batch]
   B --> C[SQLite compiler]
   C --> D[Embedded SQLite driver]
   C --> E[D1 guarded batch]
@@ -122,11 +121,22 @@ The [SQLite compiler](../packages/db-sqlite/src/compiler.ts) shares parameter bi
 
 The [PostgreSQL compiler](../crates/hulladb_postgres/src/managed/compiler.rs) uses native parameter types and the existing scoped predicate and expression compilers. The Rust executor owns generated keys, access scope, transaction isolation, quotas and revisions. Aggregation and keyset pagination retain their specialized planners. A standalone operation without a JavaScript pre-commit check takes one request and response on a warm bridge. The bridge checks the encoded result size before commit, then sends it after commit. A lost write acknowledgement leaves the outcome unknown. Avoid automatic replay.
 
+### Choosing where to compose work
+
+- For one screen, let the route loader own the response and reuse its data in descendants. A server handler can also share the same pending read within a request. Scope reuse to the authorized identity and inputs. Refresh after a relevant write. Independent calls can observe different database states, so the SQL adapters leave request memoization to the caller.
+- Extract a named query or mutation when a use case needs a stable input, an authorization rule, reuse across callers, subscriptions or a generated client. With no framework, call the same catalogue directly. Transport coalescing belongs at the server or RPC boundary where authentication, cancellation, errors and retries are defined.
+- Use a single selection for many keys with one projection. For several known statements that should run together, return [`db.batch(q => [...])`](../packages/db-d1/README.md#ordered-batches) from a named handler or issue it directly. The callback receives only table builders. Each named call retains its own validation, permissions and lifecycle.
+- For decisions that require an intermediate result, use an interactive transaction on SQLite or PostgreSQL. On D1, express the condition in SQL when possible. A successful statement affecting zero rows still allows the rest of a batch to run.
+
+The shared builder checks ownership and constructs the entire request before execution. D1 submits a native batch. Embedded SQLite executes in order inside one transaction. PostgreSQL sends a single operations list through the local bridge and runs each item against the same transaction and remaining operation budget. A bridge request can involve several database round trips. Managed handlers use their existing transaction and charge each operation.
+
+SQL failures roll back grouped writes. After a successful standalone batch returns from storage, a JavaScript decoder can still reject the result. Keep constraints in the database. On interactive adapters, await the result and let validation failures escape the transaction callback when they must prevent commit.
+
 ### Choosing execution for local named handlers
 
 `execution: "transaction"` is the default for SQLite and PostgreSQL. Choose it for async handlers, extensions, output validation, multiple operations and decisions that require one snapshot. Explicit transactions remain available independently.
 
-Use `execution: "statement"` on a static catalogue of synchronous direct-return handlers. Supply input validators as usual. The runtime validates inputs before dispatch and rejects foreign builders or additional operation roots. The instance keeps subscriptions, invalidations and lifecycle management. Limits on interactive callbacks do not time out input validators in statement mode. Keep validation bounded and free of external side effects. Remote managed handlers keep their own authorization and transaction policy.
+Use `execution: "statement"` on a static catalogue of synchronous handlers that directly return a statement or batch. TypeScript erases return types. Probing a handler and falling back to interactive execution could repeat application code or run it outside the intended transaction. The caller chooses this mode explicitly. Supply input validators as usual. The runtime validates inputs before dispatch and rejects foreign builders or additional operation roots. The instance keeps subscriptions, invalidations and lifecycle management. Limits on interactive callbacks do not time out input validators in statement mode. Keep validation bounded and free of external side effects. Remote managed handlers keep their own authorization and transaction policy.
 
 On embedded SQLite, standalone reads and simple single inserts use SQLite's implicit transaction. A driver that returns the direct change count in the same call, including Node SQLite, can also run count-only updates and deletes this way. Row-returning updates and deletes, conflict handling, bulk inserts and pre-commit checks retain explicit rollback. Bun uses its [bounded per-connection statement cache](https://bun.sh/docs/runtime/sqlite#query) and a separate `changes()` query for counts. Cascades must never inflate the number of directly affected rows. On D1, named handlers always follow the statement contract. The default `verify: "first-use"` combines the first ordinary selection and contract check in one batch. Use `verify: "open"` for readiness checks that must fail before any operations are submitted. A write-first request still verifies before writing.
 
@@ -134,11 +144,13 @@ PostgreSQL negotiates the bridge protocol once per process before any connection
 
 ### Measuring statement costs
 
-In a local Miniflare run with a text primary key, one integer column and no secondary indexes, a warm projected update read seven rows and wrote three across four SQL statements. The application changed one row. The global and table revisions accounted for two writes. A stale conditional update with `affectedRows()` read four rows and wrote zero. Three prepared inserts in one batch wrote eight rows including index entries and both revisions. Batching amortizes the revision updates. Measurements vary with indexes, triggers, first writes and cascading relationships.
+In a local Miniflare run with a text primary key, one integer column and no secondary indexes, a warm projected update read seven rows and wrote three across four SQL statements. The application changed one row. The global and table revisions accounted for two writes. A stale conditional update with `affectedRows()` read four rows and wrote zero. Three prepared inserts in one batch wrote eight rows including index entries and both revisions. Prepared writes share one revision. Callback batches update revisions per successful write. Measurements vary with indexes, triggers, first writes and cascading relationships.
 
-Three independent D1 reads via [readBatch](../packages/db-d1/README.md#read-several-results-in-one-request) took one binding call and four statements including verification. The corresponding individual reads take three calls and six statements. These counts describe the adapter's top-level SQL. They exclude work inside triggers.
+Three independent D1 reads via [`db.batch`](../packages/db-d1/README.md#ordered-batches) took one binding call and four statements including verification. The corresponding individual reads take three calls and six statements. These counts describe the adapter's top-level SQL. They exclude work inside triggers.
 
-To measure public type costs, run `bun scripts/release/declarations.ts <installed-consumer> [tsc]` in this repository. The consumer must contain the core package and all three adapters. The check emits a catalogue with 30 tables and 60 operations, records compiler diagnostics and checks a second consumer against only the emitted declarations. It also runs during installed archive verification.
+The installed archive check builds minified direct and named D1 Workers, reports raw and compressed sizes, and checks their module graphs for server or device runtimes.
+
+To measure public type costs, run `bun scripts/release/declarations.ts <installed-consumer> [tsc]` in this repository. The consumer must contain the core package and all three adapters. The check emits a catalogue with 30 tables and 61 operations, records compiler diagnostics and checks a second consumer against only the emitted declarations. It also runs during installed archive verification.
 
 ## Declarations and application instances
 

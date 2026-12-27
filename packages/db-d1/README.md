@@ -27,9 +27,9 @@ By default `d1` verifies the installed schema on first use. Opening an unused ha
 
 Use `verify: "open"` for a readiness check or when you must detect a mismatch before other work starts. Code that previously relied on `await d1(...)` alone to verify connectivity or the schema should pass this option explicitly. `d1.initialize` always verifies during initialization.
 
-## Read several results in one request
+## Ordered batches
 
-Use `readBatch` for independent reads that should share a snapshot. Return a tuple of builders synchronously. Each result gets its usual decoding, projection and position in the tuple. The adapter verifies ownership and compiles every read before submitting one native batch. One schema check covers all reads. A failing check or decoder rejects the whole result.
+Return a nonempty tuple of table operations synchronously from `db.batch`. A named query can return a read batch. A mutation or trusted server handle can also write. All three SQL adapters preserve tuple positions, projections and result types.
 
 ```ts
 import { defineSchema, defineTable, v } from "@hulla/db";
@@ -42,20 +42,28 @@ const schema = defineSchema({
   }),
 });
 
-export async function offers(binding: D1Database, ceiling: number) {
-  const db = await d1({ schema, binding });
-  const [rows, summary] = await db.readBatch(q => {
-    const matches = q.select("offers").where("price", "<", ceiling);
-    return [
-      matches.orderBy("price").limit(20),
-      matches.aggregate(a => ({ total: a.count() })),
-    ];
-  });
+const catalogue = schema.query(({ db }) => db.batch(q => [
+  q.select("offers", ["sku", "price"]).orderBy("price").limit(20),
+  q.select("offers").aggregate(a => ({ total: a.count() })),
+]));
+
+const discount = schema.mutation(({ db }) => db.batch(q => [
+  q.update("offers", { price: 1999 }).where({ sku: "example", price: 2499 }).affectedRows(),
+  q.select("offers", ["price"]).where({ sku: "example" }).unique(),
+]));
+
+export async function offers(binding: D1Database) {
+  const db = await d1({ schema, binding, functions: { catalogue, discount } });
+  const [rows, summary] = await db.functions.catalogue();
   return { rows, total: summary.total };
 }
 ```
 
-For multiple keys from one table with the same projection, use one `where("sku", "in", keys)` selection when the keys fit the parameter budget. A batch still executes one SQL statement for each requested result. Keep atomic writes on `db.batch`.
+D1 compiles every item before dispatch. One native batch executes the statements in order under one schema guard. A cold write also needs the initial contract check. SQL errors roll back the batch. Each write that affects rows advances the revision and marks affected tables. A missed predicate returns zero or an empty result and later statements still run. In `discount`, the second statement reads the resulting price even if the update missed.
+
+Use distinct builders from the callback. Nested batches, named calls and async callbacks cannot participate. JavaScript decoding, including the cardinality check in `unique()`, runs after D1 commits. A decoding error rejects the result and leaves committed writes intact. Use database constraints for invariants and avoid blind retries.
+
+Prefer a single `where("sku", "in", keys)` selection for many keys with one projection when they fit the parameter budget. Each result in a batch still requires SQL. Use [prepared batches](#prepared-batches) for keyed upserts, a shared revision or durable retry receipts.
 
 ## Named queries and mutations
 
@@ -95,10 +103,10 @@ export async function entries(env: Env, verifiedUserId: string) {
 
 Await `operations.list()` or `operations.rename(edit)` on the returned object. A missed predicate returns an empty array. Calls run independently. D1 exposes request-scoped promises here. Use `db.live` separately for revision polling. A function registry grants no network access by itself. Keep handler code on the server and choose which operations to expose.
 
-- Return one builder synchronously from the provided `db`. Inputs may use asynchronous Standard Schema validation. The adapter checks the plan before sending it to the same executor used for direct statements.
+- Return one builder or batch synchronously from the provided `db`. Inputs may use asynchronous Standard Schema validation. The adapter checks the plan before sending it to the same executor used for direct statements.
 - TypeScript rejects async handlers, output validators, extensions, limits, bulk inserts, conflict handlers, row expectations, cursor pagination and grouped aggregates in the D1 catalogue. Dynamic predicates and driver-specific scalar support are checked at execution. Registration verifies schema ownership and rejects extensions, limits, replicas and output validators. Invalid runtime returns, multiple statement roots, premature execution and foreign builders fail before the handler's statement reaches storage.
 - The guarantee covers operations on the supplied handle. Keep external effects and captured database handles out of handlers. Project the returned columns in SQL. JavaScript code running after a successful D1 write cannot undo it.
-- Keep keyed upserts, grouped writes and request receipts on the native prepared batch path. Interactive transaction functions stay on SQLite or PostgreSQL.
+- Keep keyed upserts and request receipts on the native prepared batch path. Interactive transaction functions stay on SQLite or PostgreSQL.
 
 ## Use one statement across adapters
 
@@ -129,7 +137,7 @@ export async function renameOnWorker(env: Env, owner: string, edit: Edit) {
 
 A missing, unauthorized or stale entry produces the same empty result and leaves revisions unchanged. Use `.affectedRows()` instead of `.returning(...)` when only the count matters. Updates and deletes require `.where(...)`. Use `.where(true)` only for intentional whole-table changes. Single inserts return one row and accept a projection.
 
-Each statement commits independently. The [D1 batch](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch) includes the schema guard, write and revision updates in one binding call. Use native tables for these statements. SQLite `INSTEAD OF` view triggers do not contribute to direct change counts. Keep multi-write atomicity, upserts and retry receipts on the explicit prepared batch API. D1 rejects interactive expectations, bulk inserts and conflict callbacks on the statement builder before execution. Checking the result in JavaScript cannot roll back a committed statement.
+Each standalone write commits independently. The [D1 batch](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch) includes the schema guard, write and revision updates in one binding call. Use native tables for these statements. SQLite `INSTEAD OF` view triggers do not contribute to direct change counts. Keep upserts and retry receipts on the explicit prepared batch API. D1 rejects interactive expectations, bulk inserts and conflict callbacks on the statement builder before execution. Checking the result in JavaScript cannot roll back a committed statement.
 
 ## Prepared batches
 
@@ -144,11 +152,11 @@ const stop = handle.subscribe(state => {
 }, { signal: request.signal });
 ```
 
-A live query takes one Hulla selection. D1 reads the result and revision in one batch. Observed queries on the same request-owned handle share revision polling, which defaults to every two seconds and is configurable through `pollIntervalMs`. A commit through this adapter triggers a fresh selection when it affects the observed table, including through a foreign-key cascade or set-null action. Writes made through raw SQL or the D1 dashboard bypass that revision.
+A live query takes a single selection. D1 reads the result and revision in one batch. Observed queries on the same request-owned handle share revision polling, which defaults to every two seconds and is configurable through `pollIntervalMs`. A commit through this adapter triggers a fresh selection when it affects the observed table, including through a foreign-key cascade or set-null action. Writes made through raw SQL or the D1 dashboard bypass that revision.
 
 Pass the request’s abort signal when subscribing or unsubscribe when the consumer disconnects. The handle budgets up to 32 live D1 calls per request by default, including revision checks and snapshot batches. Set `liveCallLimit` when opening the handle to adjust the budget to your Workers plan and the rest of the request’s D1 usage. Each observed query also has a lifetime of five minutes by default, configurable through `maxDurationMs`. The available Worker request budget can be smaller if other code uses D1 in the same request. When a limit is reached, the affected subscriptions emit a `live_reconnect` error and stop polling. The `liveResponse` helper closes the stream at that boundary. A browser EventSource reconnects with a new request and receives the latest snapshot. Use a D1 session binding when opting into read replicas and pass bookmarks across requests to preserve session consistency.
 
-Initialization provisions the schema explicitly and verifies the stored contract on subsequent initializations. Schema upgrades require an explicit migration. D1 supports independent statements and atomic prepared batches. Existing JavaScript mutation handlers with interactive transaction callbacks require an embedded SQLite or PostgreSQL connection.
+Initialization provisions the schema explicitly and verifies the stored contract on subsequent initializations. Schema upgrades require an explicit migration. D1 supports independent statements and atomic batches. Existing JavaScript mutation handlers with interactive transaction callbacks require an embedded SQLite or PostgreSQL connection.
 
 ## Serve an authorized live query
 
