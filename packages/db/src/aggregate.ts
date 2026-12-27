@@ -1,4 +1,4 @@
-import type { DatabaseOperation } from "./database.ts";
+import type { DatabaseOperation, Requires } from "./database.ts";
 import type { CompiledTable } from "./schema.ts";
 import { fieldPath, type FieldReference } from "./fields.ts";
 import { predicateParser, type Expressions, type Predicate } from "./filters.ts";
@@ -25,10 +25,10 @@ type DecimalKeys<A extends AggregateSelection> = { [K in keyof A]: A[K] extends 
 type TextHelpers = "contains" | "startsWith" | "endsWith" | "like" | "ilike";
 type HavingExpressions<R, T extends string, N extends keyof R, B = R> =
   Omit<Expressions<R, T, B>, TextHelpers> & Pick<Expressions<Omit<R, N>, T, Omit<B, N>>, TextHelpers>;
-export interface GroupedAggregate<R, T extends string = string, N extends keyof R = never, B = R> extends DatabaseOperation<R[]> {
+export interface GroupedAggregate<R, T extends string = string, N extends keyof R = never, B = R> extends DatabaseOperation<R[]>, Requires<"postgres"> {
   having(predicate: (expressions: HavingExpressions<R, T, N, B>) => Predicate): GroupedAggregate<R, T, N, B>;
   orderBy(field: Extract<keyof R, string>, direction?: "asc" | "desc"): GroupedAggregate<R, T, N, B>;
-  limit(count: number): DatabaseOperation<R[]>;
+  limit(count: number): DatabaseOperation<R[]> & Requires<"postgres">;
 }
 export interface GroupedQuery<R, G extends keyof R, T extends string = string, B = R> {
   aggregate<A extends AggregateSelection>(

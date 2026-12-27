@@ -1,3 +1,4 @@
+import { verifyDeclarations } from "./declarations.ts";
 import assert from "node:assert/strict";
 import { cp, mkdtemp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -113,6 +114,7 @@ try {
   for (const match of notices.matchAll(/\]\((licenses\/[^)]+)\)/g)) assert(await Bun.file(join(postgres, match[1]!)).exists());
   assert(notices.includes("rquickjs-sys"), "QuickJS native notices missing");
   assert(notices.includes("ring"), "TLS native notices missing");
+  await verifyDeclarations(consumer);
   await mkdir(join(consumer, "db"));
   await Bun.write(join(consumer, "db/schema.ts"), `import { defineSchema, defineTable, v } from '@hulla/db/schema';\nimport {betterAuthTables} from '@hulla/db-better-auth/schema';\nexport default defineSchema({ ...betterAuthTables(), notes: defineTable({ title: v.string(), data: v.object({ rank: v.number() }) }) });\n`);
   await Bun.write(join(consumer, "db.config.ts"), `import {defineConfig} from '@hulla/db/config';\nexport default defineConfig({database:{server:{url:'postgresql://unused@127.0.0.1:1/unused'},client:{url:'https://database.example.com'}}});\n`);

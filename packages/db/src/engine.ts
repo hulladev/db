@@ -8,10 +8,10 @@ import type { FunctionSource } from "./function-source.ts";
 export { createDatabase } from "./database-instance.ts";
 export { registerDatabaseFactory } from "./database-instance.ts";
 export type { Database, DatabaseState, FunctionBindings, SourceFunctions } from "./database-instance.ts";
-export type DatabaseOptions<S extends SchemaDefinition, Connection, F extends FunctionSource | undefined, C extends readonly SourceConnection<SourcesOf<S>>[]> =
+export type DatabaseOptions<S extends SchemaDefinition, Connection, F extends FunctionSource | undefined, C extends readonly SourceConnection<SourcesOf<S>>[], Engine extends string = "portable"> =
   Connection & { readonly schema: S; readonly functions?: F;
     /** Local named handlers default to interactive transactions. */
-    readonly execution?: "transaction" | (F extends StatementCatalogue ? "statement" : never);
+    readonly execution?: "transaction" | ([F] extends [StatementCatalogue<Engine>] ? "statement" : never);
   } & SourceSettings<S, C>;
 
 export interface TransactionOptions { readonly retries?: number }

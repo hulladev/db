@@ -9,8 +9,8 @@ import { readonly as readonlyResult } from "./handles.ts";
 import type { SchemaDefinition } from "./schema.ts";
 import { validateSchema } from "./validation.ts";
 
-export interface StatementCatalogue {
-  readonly [name: string]: StatementDefinition | StatementCatalogue;
+export interface StatementCatalogue<Engine extends string = "portable"> {
+  readonly [name: string]: StatementDefinition<Engine> | StatementCatalogue<Engine>;
 }
 export type StatementBindings<F> = F extends StatementDefinition
   ? (...args: [Input<F>] extends [undefined] ? [] : [input: Input<F>]) => Promise<Output<F>>

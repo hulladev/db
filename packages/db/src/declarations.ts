@@ -1,4 +1,4 @@
-import type { DatabaseOperation } from "./database.ts";
+import type { StatementOperation } from "./database.ts";
 import { captureInput as copySubmitted } from "./function-input.ts";
 import { validateLimits, type InvocationLimits } from "./config.ts";
 import type { FunctionKind, FunctionSignature } from "./contracts.ts";
@@ -29,12 +29,17 @@ export interface FunctionDefinition<K extends FunctionKind, I, O, C> extends Fun
 /** A synchronous builder return can run on a statement-only adapter. The
  * adapter also verifies ownership and the returned plan at runtime. */
 declare const statement: unique symbol;
-type StatementMarker = { readonly [statement]: true };
-export type StatementDefinition = FunctionDefinition<FunctionKind, unknown, unknown, unknown> & StatementMarker;
-type InferredDefinition<K extends FunctionKind, I, O, C> = FunctionDefinition<K, I, Awaited<O>, C> &
-  ([O] extends [DatabaseOperation<unknown>]
-    ? [Extract<O, Promise<unknown>>] extends [never] ? StatementMarker : {}
-    : {});
+export type StatementMarker<Engine extends string> = { readonly [statement]: Engine };
+export type StatementDefinition<Engine extends string = "portable"> =
+  FunctionDefinition<FunctionKind, unknown, unknown, unknown> & StatementMarker<Engine>;
+type StatementCapability<O, Extended extends boolean> = true extends Extended ? never
+  : [Extract<O, Promise<unknown>>] extends [never]
+    ? [O] extends [StatementOperation] ? "portable"
+    : [O] extends [StatementOperation<"postgres">] ? "postgres" : never
+  : never;
+
+export type InferredDefinition<K extends FunctionKind, I, O, C, Engine extends string> =
+  FunctionDefinition<K, I, O, C> & ([Engine] extends [never] ? {} : StatementMarker<Engine>);
 
 type Combine<A, B> = [A] extends [undefined] ? B : [B] extends [undefined] ? A : A & B;
 type Reserved = "db" | "identity" | "__proto__" | "prototype" | "constructor";
@@ -53,19 +58,24 @@ type AddedContext<E> = [E] extends [void] ? unknown : E;
 type ReplicaRows<B> = B extends { readonly $inferSelect: infer R } ? R[] : never;
 type ReplicaOptions<K, B> = K extends "query" ? { readonly replica: B; readonly output?: never; readonly limits?: InvocationLimits } : never;
 
-export interface Declarer<K extends FunctionKind, C, I = undefined, P = undefined> {
+export interface Declarer<K extends FunctionKind, C, I = undefined, P = undefined, Extended extends boolean = false> {
   <B extends BoundTableShape & TableShape, O extends ReplicaRows<B> | PromiseLike<ReplicaRows<B>>>(options: ReplicaOptions<K, B> & {
     readonly input?: undefined; readonly handler: (context: C, input: P) => O;
   }): FunctionDefinition<K, I, Awaited<O>, C>;
   <B extends BoundTableShape & TableShape, S extends StandardSchema, O extends ReplicaRows<B> | PromiseLike<ReplicaRows<B>>>(options: ReplicaOptions<K, B> & {
     readonly input: S; readonly handler: (context: C, input: Combine<P, SchemaOutput<S>>) => O;
   } & DisjointInputs<P, SchemaOutput<S>>): FunctionDefinition<K, Combine<I, SchemaInput<S>>, Awaited<O>, C>;
-  <O>(handler: (context: C, input: P) => O): InferredDefinition<K, I, O, C>;
-  <O>(options: { readonly limits?: InvocationLimits; readonly handler: (context: C, input: P) => O; readonly input?: undefined; readonly output?: undefined }): InferredDefinition<K, I, O, C>;
+  <O>(handler: (context: C, input: P) => O): InferredDefinition<K, I, Awaited<O>, C, StatementCapability<O, Extended>>;
+  <O>(options: { readonly limits?: undefined; readonly handler: (context: C, input: P) => O; readonly input?: undefined; readonly output?: undefined }): InferredDefinition<K, I, Awaited<O>, C, StatementCapability<O, Extended>>;
+  <S extends StandardSchema, O>(options: { readonly limits?: undefined;
+    readonly input: S; readonly output?: undefined;
+    readonly handler: (context: C, input: Combine<P, SchemaOutput<S>>) => O;
+  } & DisjointInputs<P, SchemaOutput<S>>): InferredDefinition<K, Combine<I, SchemaInput<S>>, Awaited<O>, C, StatementCapability<O, Extended>>;
+  <O>(options: { readonly limits?: InvocationLimits; readonly handler: (context: C, input: P) => O; readonly input?: undefined; readonly output?: undefined }): FunctionDefinition<K, I, Awaited<O>, C>;
   <S extends StandardSchema, O>(options: { readonly limits?: InvocationLimits;
     readonly input: S; readonly output?: undefined;
     readonly handler: (context: C, input: Combine<P, SchemaOutput<S>>) => O;
-  } & DisjointInputs<P, SchemaOutput<S>>): InferredDefinition<K, Combine<I, SchemaInput<S>>, O, C>;
+  } & DisjointInputs<P, SchemaOutput<S>>): FunctionDefinition<K, Combine<I, SchemaInput<S>>, Awaited<O>, C>;
   <S extends StandardSchema, O extends StandardSchema>(options: { readonly limits?: InvocationLimits;
     readonly input: S; readonly output: O;
     readonly handler: (context: C, input: Combine<P, SchemaOutput<S>>) => SchemaInput<O> | Promise<SchemaInput<O>>;
@@ -75,14 +85,14 @@ export interface Declarer<K extends FunctionKind, C, I = undefined, P = undefine
     readonly handler: (context: C, input: P) => SchemaInput<O> | Promise<SchemaInput<O>>;
   }): FunctionDefinition<K, I, SchemaOutput<O>, C>;
 
-  extend<E>(handler: (context: C, input: P) => E & ValidExtension<C, Awaited<E>>): Declarer<K, C & AddedContext<Awaited<E>>, I, P>;
+  extend<E>(handler: (context: C, input: P) => E & ValidExtension<C, Awaited<E>>): Declarer<K, C & AddedContext<Awaited<E>>, I, P, true>;
   extend<E>(options: {
     readonly input?: undefined; readonly handler: (context: C, input: P) => E & ValidExtension<C, Awaited<E>>;
-  }): Declarer<K, C & AddedContext<Awaited<E>>, I, P>;
+  }): Declarer<K, C & AddedContext<Awaited<E>>, I, P, true>;
   extend<S extends StandardSchema, E>(options: {
     readonly input: S;
     readonly handler: (context: C, input: Combine<P, SchemaOutput<S>>) => E & ValidExtension<C, Awaited<E>>;
-  } & DisjointInputs<P, SchemaOutput<S>>): Declarer<K, C & AddedContext<Awaited<E>>, Combine<I, SchemaInput<S>>, Combine<P, SchemaOutput<S>>>;
+  } & DisjointInputs<P, SchemaOutput<S>>): Declarer<K, C & AddedContext<Awaited<E>>, Combine<I, SchemaInput<S>>, Combine<P, SchemaOutput<S>>, true>;
 }
 
 function declarationOptions(value: unknown, extension: boolean, kind?: FunctionKind): { input?: StandardSchema; output?: StandardSchema; limits?: InvocationLimits; replica?: BoundTableShape & TableShape; handler: (context: unknown, input: unknown) => unknown } {

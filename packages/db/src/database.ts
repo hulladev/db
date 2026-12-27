@@ -19,6 +19,10 @@ export type { Aggregates, AggregateValue, AggregateResult, GroupedQuery, Grouped
 
 type Tables<S extends SchemaDefinition> = Extract<keyof S["tables"], string>;
 type WritableTables<S extends SchemaDefinition> = { [T in Tables<S>]: S["tables"][T] extends ReplicaTable<TableShape> ? never : T }[Tables<S>];
+declare const requirement: unique symbol;
+export type Requires<C> = { readonly [requirement]?: C };
+export type StatementOperation<C = never> = DatabaseOperation<unknown> & Requires<C>;
+
 export interface DatabaseOperation<T> extends PromiseLike<T> {
   catch<TResult = never>(onRejected: (reason: unknown) => TResult | PromiseLike<TResult>): Promise<T | TResult>;
   finally(onFinally: () => void): Promise<T>;
@@ -60,25 +64,25 @@ export interface SelectQuery<R, T extends string = string, O = R, B = R>
   orderBy(field: Field<R, T, B>, direction?: "asc" | "desc"): SelectQuery<R, T, O, B>;
   limit(count: number, options?: { readonly offset?: number }): DatabaseOperation<O[]>;
   unique(): DatabaseOperation<O | null>;
-  paginate(options: PageOptions): DatabaseOperation<Page<O>>;
+  paginate(options: PageOptions): DatabaseOperation<Page<O>> & Requires<"postgres">;
   aggregate<A extends AggregateSelection>(select: (aggregates: Aggregates<R, T, B>) => A): DatabaseOperation<AggregateResult<A>>;
   groupBy<const G extends readonly [GroupKey<B> & keyof R, ...(GroupKey<B> & keyof R)[]]>(...fields: G): GroupedQuery<R, G[number], T, B>;
 }
-export interface WriteQuery<R, T extends string = string, O = R, B = R, Interactive extends boolean = true>
-  extends DatabaseOperation<O[]>, Where<R, WriteQuery<R, T, O, B, Interactive>, T, B> {
-  returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): WriteQuery<R, T, Projected<R, P>, B, Interactive>;
-  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => WriteQuery<R, T, O, B, Interactive>;
-  affectedRows(): DatabaseOperation<number>;
+export interface WriteQuery<R, T extends string = string, O = R, B = R, Interactive extends boolean = true, Checked extends boolean = false>
+  extends Requires<true extends Checked ? "transaction" : never>, DatabaseOperation<O[]>, Where<R, WriteQuery<R, T, O, B, Interactive, Checked>, T, B> {
+  returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): WriteQuery<R, T, Projected<R, P>, B, Interactive, Checked>;
+  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => WriteQuery<R, T, O, B, Interactive, true>;
+  affectedRows(): DatabaseOperation<number> & Requires<true extends Checked ? "transaction" : never>;
 }
-export interface PendingWrite<R, T extends string = string, O = R, B = R, Interactive extends boolean = true>
-  extends Where<R, WriteQuery<R, T, O, B, Interactive>, T, B> {
-  returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): PendingWrite<R, T, Projected<R, P>, B, Interactive>;
-  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => PendingWrite<R, T, O, B, Interactive>;
+export interface PendingWrite<R, T extends string = string, O = R, B = R, Interactive extends boolean = true, Checked extends boolean = false>
+  extends Where<R, WriteQuery<R, T, O, B, Interactive, Checked>, T, B> {
+  returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): PendingWrite<R, T, Projected<R, P>, B, Interactive, Checked>;
+  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => PendingWrite<R, T, O, B, Interactive, true>;
 }
-export interface InsertQuery<R, Bulk extends boolean = false, O = R, Targets extends readonly string[] = readonly string[], P = Partial<R>, Skip extends boolean = false, B = R, Stored = B, Interactive extends boolean = true> extends DatabaseOperation<Bulk extends true ? O[] : Skip extends true ? O | null : O> {
-  returning<const Selection extends Projection<R>>(projection: Selection & ValidProjection<R, Selection>): InsertQuery<R, Bulk, Projected<R, Selection>, Targets, P, Skip, B, Stored, Interactive>;
-  onConflict<S extends boolean>(policy: Interactive extends true ? (selector: ConflictSelector<R, P, Targets, B, Stored>) => ConflictPolicy<S> : never): InsertQuery<R, Bulk, O, Targets, P, S, B, Stored, Interactive>;
-  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => InsertQuery<R, Bulk, O, Targets, P, Skip, B, Stored, Interactive>;
+export interface InsertQuery<R, Bulk extends boolean = false, O = R, Targets extends readonly string[] = readonly string[], P = Partial<R>, Skip extends boolean = false, B = R, Stored = B, Interactive extends boolean = true, Checked extends boolean = Bulk> extends Requires<true extends Checked ? "transaction" : never>, DatabaseOperation<Bulk extends true ? O[] : Skip extends true ? O | null : O> {
+  returning<const Selection extends Projection<R>>(projection: Selection & ValidProjection<R, Selection>): InsertQuery<R, Bulk, Projected<R, Selection>, Targets, P, Skip, B, Stored, Interactive, Checked>;
+  onConflict<S extends boolean>(policy: Interactive extends true ? (selector: ConflictSelector<R, P, Targets, B, Stored>) => ConflictPolicy<S> : never): InsertQuery<R, Bulk, O, Targets, P, S, B, Stored, Interactive, true>;
+  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => InsertQuery<R, Bulk, O, Targets, P, Skip, B, Stored, Interactive, true>;
 }
 export interface ReadDatabase<S extends SchemaDefinition> {
   select<B extends BoundTableShape<S> & TableShape>(table: B): SelectQuery<Row<S, Extract<BoundName<B>, keyof S["tables"]>>, Extract<BoundName<B>, string>, BoundRow<S, B>, StorageRow<S, Extract<BoundName<B>, keyof S["tables"]>>>;
@@ -174,10 +178,16 @@ export function createDatabase<S extends SchemaDefinition>(
     return predicateParser(name, table(name).fields)(args);
   }
   async function affectedRows(operation: FilteredWrite & { projection?: never }, check?: (result: unknown) => void): Promise<number> {
-    return await request({ ...operation, countOnly: true }, result => {
+    // Only user expectations require an interactive pre-commit callback.
+    function validate(result: unknown): asserts result is number {
       if (typeof result !== "number" || !Number.isSafeInteger(result) || result < 0) throw new TypeError("Invalid database affected row count");
-      check?.(result);
-    }) as number;
+    }
+    const result = await request({ ...operation, countOnly: true }, check && (count => {
+      validate(count);
+      check(count);
+    }));
+    validate(result);
+    return result;
   }
   const read: ReadDatabase<S> = {
     select(input: TableInput<S, Tables<S>>, inputProjection?: unknown) {

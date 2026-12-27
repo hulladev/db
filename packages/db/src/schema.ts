@@ -1061,3 +1061,8 @@ export function parsePatch<
 >(schema: S, table: T, input: unknown): Patch<S, T> {
   return parseRecord(schema, table, input, "patch") as Patch<S, T>;
 }
+
+// Keep the constructor private to the SDK while making inferred declarations portable.
+export type { Field, JsonValidator };
+export type { Requires } from "./database.ts";
+export type { FunctionDefinition, StatementMarker, InferredDefinition } from "./declarations.ts";

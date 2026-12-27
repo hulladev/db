@@ -1,4 +1,4 @@
-import { v } from "../../src/index.ts";
+import { defineSchema, defineTable, v } from "../../src/index.ts";
 import { schema } from "./local-schema.ts";
 import { create, list } from "./local-functions.ts";
 import { objectInput } from "./standard.ts";
@@ -26,4 +26,33 @@ export async function exercise(api: {
   const updated = await api.rename({ title: "after" });
   const removed = await api.clear();
   return { created: created.title, titles: rows.map(row => row.title), updated, removed };
+}
+
+export const inventory = defineSchema({
+  stock: defineTable({ sku: v.string(), version: v.int64(), tag: v.string().nullable() },
+    { primaryKey: "sku", keyGeneration: "none" }),
+});
+export const stock = {
+  seed: inventory.mutation({
+    input: objectInput({ sku: v.string(), tag: v.string().nullable() }),
+    handler: ({ db }, item) => db.insert("stock", { ...item, version: 1 }).returning(["sku"]),
+  }),
+  claim: inventory.mutation(({ db }) => db.update("stock", { version: 2 })
+    .where({ sku: "a", version: 1 }).affectedRows()),
+  available: inventory.query(({ db }) => db.select("stock", ["sku", "version"])
+    .where("tag", "in", ["game", null]).orderBy("version", "desc").orderBy("sku").limit(3)),
+  missing: inventory.query(({ db }) => db.select("stock", ["sku"]).where("tag", "is", null).unique()),
+};
+export async function exerciseStock(api: {
+  seed(item: { sku: string; tag: string | null }): PromiseLike<{ sku: string }>;
+  claim(): PromiseLike<number>;
+  available(): PromiseLike<readonly { sku: string; version: number }[]>;
+  missing(): PromiseLike<{ sku: string } | null>;
+}) {
+  for (const [sku, tag] of [["c", "game"], ["b", null], ["d", "book"], ["a", "game"]] as const) {
+    await api.seed({ sku, tag });
+  }
+  const changed = await api.claim();
+  const stale = await api.claim();
+  return { changed, stale, available: await api.available(), missing: await api.missing() };
 }

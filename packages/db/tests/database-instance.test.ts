@@ -7,7 +7,7 @@ import { sqlite } from '@hulla/db-sqlite';
 import { bunSQLiteDriver } from '@hulla/db-sqlite/bun';
 import { postgres } from '@hulla/db-postgres';
 import { schema } from './fixtures/local-schema.ts';
-import { exercise, tasks } from './fixtures/statement-contract.ts';
+import { exercise, tasks, exerciseStock, inventory, stock } from './fixtures/statement-contract.ts';
 import * as declarations from './fixtures/local-functions.ts';
 import { defineSchema, defineTable, v } from '../src/index.ts';
 import { createQueryObserver } from '../src/bindings.ts';
@@ -421,6 +421,19 @@ test(`single-statement declarations work on ${statementUrl ? 'PostgreSQL' : 'SQL
     await db.ready();
     expect(await exercise(db.functions)).toEqual({
       created: 'before', titles: ['before'], updated: [{ title: 'after' }], removed: 1,
+    });
+  } finally { await db.close(); }
+});
+
+test('single-statement declarations preserve nullable predicates, ordering and stale write counts', async () => {
+  const options = { schema: inventory, functions: stock, execution: "statement" } as const;
+  const db = statementUrl
+    ? postgres.initialize({ ...options, url: statementUrl, namespace: 'stock_' + crypto.randomUUID().replaceAll('-', '') })
+    : sqlite.initialize({ ...options, filename: ':memory:' });
+  try {
+    expect(await exerciseStock(db.functions)).toEqual({
+      changed: 1, stale: 0, missing: { sku: "b" },
+      available: [{ sku: "a", version: 2 }, { sku: "b", version: 1 }, { sku: "c", version: 1 }],
     });
   } finally { await db.close(); }
 });

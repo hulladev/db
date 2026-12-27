@@ -11,8 +11,8 @@ export function postgresDescriptor(connect: Connector): DatabaseEngine<"postgres
 }
 export function postgresFactory(connect: Connector) {
   const engine = postgresDescriptor(connect);
-  const create = <const S extends SchemaDefinition, const F extends FunctionSource | undefined = undefined, const R extends readonly SourceConnection<SourcesOf<S>>[] = readonly SourceConnection<SourcesOf<S>>[]>(options: DatabaseOptions<S, PostgresConnection, F, R>) => createDatabase<S, F>(engine, options);
-  const initialize = <const S extends SchemaDefinition, const F extends FunctionSource | undefined = undefined, const R extends readonly SourceConnection<SourcesOf<S>>[] = readonly SourceConnection<SourcesOf<S>>[]>(options: DatabaseOptions<S, PostgresConnection, F, R>) => createDatabase<S, F>(engine, options, true);
+  const create = <const S extends SchemaDefinition, const F extends FunctionSource | undefined = undefined, const R extends readonly SourceConnection<SourcesOf<S>>[] = readonly SourceConnection<SourcesOf<S>>[]>(options: DatabaseOptions<S, PostgresConnection, F, R, "portable" | "postgres">) => createDatabase<S, F>(engine, options);
+  const initialize = <const S extends SchemaDefinition, const F extends FunctionSource | undefined = undefined, const R extends readonly SourceConnection<SourcesOf<S>>[] = readonly SourceConnection<SourcesOf<S>>[]>(options: DatabaseOptions<S, PostgresConnection, F, R, "portable" | "postgres">) => createDatabase<S, F>(engine, options, true);
   registerDatabaseFactory(create, engine);
   registerDatabaseFactory(initialize, engine);
   return Object.assign(create, { initialize });

@@ -33,3 +33,4 @@ export type { Expressions, Predicate } from "./filters.ts";
 export type { OfflineConflict, OfflineResolution, OfflineResolver } from "./offline.ts";
 export type { SourceConnection } from "./connection-options.ts";
 export { defineConfig } from "./config.ts";
+export type { Field, JsonValidator, Requires, FunctionDefinition, StatementMarker, InferredDefinition } from "./schema.ts";
