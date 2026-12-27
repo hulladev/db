@@ -133,8 +133,9 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
     // A standalone SELECT owns its SQLite snapshot. A plain single insert is
     // fully checked before SQL. Keep a rollback boundary for multi-step writes
     // and every operation with a pre-commit result check.
-    const atomic = !write || (operation.method === "insert" && !validate
-      && !operation.conflict && !Array.isArray(operation.values));
+    const atomic = !write || (!validate && (operation.method === "insert"
+      ? !operation.conflict && !Array.isArray(operation.values)
+      : operation.countOnly && driver.executeChanges !== undefined));
     const result = await enqueue(async () => {
       const replica = guard(operation), epoch = storage.epoch;
       const result = await engine.operation(operation);

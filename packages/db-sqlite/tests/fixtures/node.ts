@@ -18,12 +18,12 @@ try {
   const settings = { async open() {
     const driver = nodeSQLiteDriver(filename);
     return {
+      ...driver,
       async execute(...args: Parameters<typeof driver.execute>) {
         const rows = await driver.execute(...args);
         selectedColumns = rows[0] && Object.keys(rows[0]);
         return rows;
       },
-      close: () => driver.close(),
     };
   } };
   db = sqlite.initialize({ schema: definition, ...settings });
@@ -36,6 +36,8 @@ try {
     await tx.update("items", { label: { text: "must roll back" } }).where({ id: row.id });
     try { await tx.insert("items", { id: row.id, value: 0n, label: { text: "Duplicate" } }); } catch {}
   }));
+  await assert.rejects(Promise.resolve(db.delete("items").where(true).expectRows(2).affectedRows()), { code: "row_expectation_failed" });
+  assert.equal(await db.delete("items").where({ value: 0n }).affectedRows(), 0);
   const publicItems = definition.tables.items.omit("label");
   assert.deepEqual(await db.select(publicItems), [{ id: row.id, value: 9223372036854775807n }]);
   assert.deepEqual(selectedColumns, ["id", "value"]);

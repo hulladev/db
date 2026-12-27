@@ -8,6 +8,9 @@ export function nodeSQLiteDriver(filename: string): SQLiteDriver {
     execute(sql, parameters = []) {
       return connection.prepare(sql).all(...parameters) as SQLiteRecord[];
     },
+    executeChanges(sql, parameters = []) {
+      return Number(connection.prepare(sql).run(...parameters).changes);
+    },
     close() { connection.close(); },
   };
 }

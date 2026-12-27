@@ -7,6 +7,8 @@ export interface SQLiteStatement {
 }
 
 export interface SQLiteExecutor {
+  /** Optional single-call DML with a direct row count, excluding triggers and cascades. */
+  executeChanges?(sql: string, parameters?: readonly SQLiteValue[]): number | PromiseLike<number>;
   execute(sql: string, parameters?: readonly SQLiteValue[]): PromiseLike<readonly SQLiteRecord[]> | readonly SQLiteRecord[];
 }
 

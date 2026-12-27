@@ -7,9 +7,9 @@ export async function bunSQLiteDriver(filename: string): Promise<SQLiteDriver> {
   const connection = new Database(filename, { strict: true });
   return {
     execute(sql, parameters = []) {
-      const statement = connection.prepare(sql);
-      try { return statement.all(...parameters) as SQLiteRecord[]; }
-      finally { statement.finalize(); }
+      // Bun bounds this per-connection statement cache and rebinds every call.
+      // Keep changes() for counts because run().changes includes cascades.
+      return connection.query(sql).all(...parameters) as SQLiteRecord[];
     },
     close() { connection.close(true); },
   };

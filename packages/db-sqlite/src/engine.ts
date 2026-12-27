@@ -45,10 +45,13 @@ export class SQLiteEngine extends SQLiteCompiler {
     return (await this.execute(sql, parameters)).map(row => this.decode(table, row, projection));
   }
   private async affectedRows({ sql, parameters }: SQLiteStatement) {
+    if (this.driver.executeChanges) return this.driver.executeChanges(sql, parameters);
     // The runtime serializes operations on this dedicated SQLite connection.
     // changes() counts direct changes, excluding cascades and trigger changes.
     await this.execute(sql, parameters);
-    return (await this.execute("SELECT changes() AS count"))[0]?.count;
+    const count = (await this.execute("SELECT changes() AS count"))[0]?.count;
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) throw new TypeError("Invalid SQLite change count");
+    return count;
   }
   async operation(operation: StorageOperation): Promise<unknown> {
     if (!isWrite(operation)) return executeRead(this, operation, ({ sql, parameters }) => this.execute(sql, parameters));
