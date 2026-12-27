@@ -37,7 +37,7 @@ function command(args: string[], cwd: string, environment?: Record<string, strin
 function start(root = project, databaseURL?: string, entry = 'db.config.ts', production = false): Session {
   const args = production
     ? [resolve(root, "node_modules/@hulla/db-postgres/dist/serve.js"), resolve(root, entry)]
-    : [cli, "dev", resolve(root, entry)];
+    : [cli, "dev", resolve(root, entry), ...(entry === "db/server.ts" ? ["--port", "0"] : [])];
   const child = Bun.spawn([node, ...args], { cwd: scratch, env: { ...env, ...(production ? { NODE_ENV: "production", PATH: scratch } : {}), ...(databaseURL === undefined ? {} : { DATABASE_URL: databaseURL }) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const session: Session = { child, exited: child.exited, output: "", expectedExit: 0 };
   async function capture(stream: ReadableStream<Uint8Array>) {
@@ -254,7 +254,7 @@ try {
   await Bun.write(entry, initializer());
   const directClient = (session: Session, write: boolean) => {
     const baseUrl = [...session.output.matchAll(/Database service listening at (http:\/\/127\.0\.0\.1:\d+)/g)].at(-1)![1];
-    return JSON.parse(app(`import {createClient} from ${imports(direct, 'db/_generated/server/_client.ts')};
+    return JSON.parse(app(`import {createClient} from ${imports(direct, 'db/_generated/client/index.ts')};
 const client=createClient({url:${JSON.stringify(baseUrl)}});
 try{${write ? 'await client.functions.create();' : ''}console.log(JSON.stringify(await client.functions.list()));}finally{await client.dispose();}`));
   };

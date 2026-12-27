@@ -7,7 +7,7 @@ import { startCLIListener, StartupCancelled } from "./cli-address.ts";
 async function main() {
   const args = process.argv.slice(2);
   if (!args.length || args.includes("--help") || args.includes("-h")) { cliOutput.help(); return; }
-  const { command, config, studio, check, ignoreFile } = parseCLI(args, process.env.NODE_ENV === "production");
+  const { command, config, studio, servicePort, check, ignoreFile } = parseCLI(args, process.env.NODE_ENV === "production");
   const configPath = resolve(config);
   if (command === "generate" || command === "dev" || command === "setup") {
     if (typeof Bun === "undefined") return (await import("./development-runtime.ts")).runDevelopmentCLI();
@@ -28,7 +28,7 @@ async function main() {
     const stop = () => { stopping = true; startup.abort(); void service?.close().catch(() => {}); };
     process.on("SIGINT", stop); process.on("SIGTERM", stop);
     try {
-      if (command === "dev") service = await (await import("./dev.ts")).startDevelopment(configPath, studio);
+      if (command === "dev") service = await (await import("./dev.ts")).startDevelopment(configPath, studio, servicePort);
       else if (command === "studio") {
         const { startStudio } = await import("./studio.ts");
         service = (await startCLIListener("Hulla Studio", { host: "127.0.0.1", port: studio!.port },
@@ -37,7 +37,7 @@ async function main() {
         const { loadHostConfiguration } = await import("@hulla/db-postgres/internal/host");
         const { config } = await loadHostConfiguration(configPath);
         const { startService } = await import("@hulla/db-postgres/service");
-        service = (await startCLIListener("Database service", { host: config.service?.host ?? "127.0.0.1", port: config.service?.port ?? 3001 },
+        service = (await startCLIListener("Database service", { host: config.service?.host ?? "127.0.0.1", port: servicePort ?? config.service?.port ?? 3001 },
           address => startService(configPath, address), { signal: startup.signal })).listener;
       }
       if (stopping) await service.close();
@@ -58,7 +58,7 @@ async function main() {
     if (command === "migrate") {
       const plan = await migrateDatabase(schema, connection, { check: check ?? false });
       for (const change of plan.changes) {
-        cliOutput.info("field" in change ? `Add ${change.kind === "add_field" ? "field" : "reference"} ${JSON.stringify(change.table)}.${JSON.stringify(change.field)}` : `${change.kind === "add_table" ? "Add table" : "Reorder fields in table"} ${JSON.stringify(change.table)}`);
+        cliOutput.info("field" in change ? `Add ${change.kind === "add_field" ? "field" : change.kind === "bound_integer" ? "safe integer bounds on" : "reference"} ${JSON.stringify(change.table)}.${JSON.stringify(change.field)}` : `${change.kind === "add_table" ? "Add table" : "Reorder fields in table"} ${JSON.stringify(change.table)}`);
       }
       cliOutput.success(plan.changes.length === 0 ? "Schema is already current." : check ? "Check complete. No changes applied. Run migrate to apply this plan." : "Schema migration applied.");
     } else {

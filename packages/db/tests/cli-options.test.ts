@@ -11,8 +11,16 @@ test("Studio flags are explicit and production access defaults to read-only", ()
   expect(parseCLI(["serve"])).toEqual({ command: "serve", config: "db.config.ts" });
 });
 
+test("service ports are independent of Studio and accept ephemeral listeners", () => {
+  const options = parseCLI(["dev", "db/server.ts", "--port", "0", "--studio", "--studio-port", "4100"]);
+  expect(options.servicePort).toBe(0);
+  expect(options.studio?.port).toBe(4100);
+  expect(parseCLI(["serve", "--port", "5100"]).servicePort).toBe(5100);
+});
+
 test("unsupported combinations cannot silently enable administration or ignore access settings", () => {
   for (const args of [
+    ["generate", "--port", "0"], ["dev", "--port", "0", "--port", "1"], ["serve", "--port", "65536"],
     ["serve", "--studio"], ["generate", "--write"], ["dev", "--studio-port", "4000"],
     ["studio", "--read-only", "--write"], ["studio", "--studio"],
     ["studio", "--studio-port", "65536"], ["studio", "--studio-port", ""],

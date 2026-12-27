@@ -1,12 +1,13 @@
-import { basename, dirname, extname, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { generatedDirectories } from '@hulla/db/internal/codegen';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { isDefinedSchema, type SchemaDefinition } from '@hulla/db/schema';
 
 /** Prepared hosting reads generated metadata, never the application's eager bootstrap. */
 export async function preparedSchema(entrypoint: string, expectedEngine?: string): Promise<{ schema: SchemaDefinition; directory: string } | undefined> {
-  const directory = resolve(dirname(entrypoint), '_generated', basename(entrypoint, extname(entrypoint)));
-  const path = resolve(directory, '_source.js');
+  const { server: directory, shared } = generatedDirectories(entrypoint);
+  const path = resolve(shared, 'source.js');
   let contents: string;
   try { contents = await readFile(path, 'utf8'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }

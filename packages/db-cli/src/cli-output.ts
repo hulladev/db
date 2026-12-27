@@ -55,6 +55,7 @@ export function createCLIOutput(stream: OutputStream, env: NodeJS.ProcessEnv = p
         ["--check", "Preview schema changes without applying them"],
         ["--ignore-file <path>", "Setup only: gitignore-syntax file used by your tools"],
         ["--studio", "Start Studio alongside dev"],
+        ["--port <port>", "Database service port for dev or serve (0 picks a free port)"],
         ["--studio-port <port>", "Studio port (default: 4983; 0 picks a free port)"],
         ["--read-only", "Disable writes in Studio (default in production)"],
         ["--write", "Allow writes in Studio"],

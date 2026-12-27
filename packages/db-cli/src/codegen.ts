@@ -6,7 +6,7 @@ import { isFunctionDefinition } from "@hulla/db/internal/functions";
 import { assertModuleName, validExportName } from "./names.ts";
 import { checkGeneratedDirectory } from "./schema-codegen.ts";
 import { compileFunctionShapes } from "./function-shapes.ts";
-import { functionDatabases, tableBindings } from "@hulla/db/internal/codegen";
+import { functionDatabases, generatedDirectories, tableBindings } from "@hulla/db/internal/codegen";
 import type { DatabaseConfiguration } from "@hulla/db/internal/codegen";
 import { workerBundleHeader } from "./worker-codegen.ts";
 
@@ -137,19 +137,20 @@ async function generateWithAnalysis(options: GenerationOptions, analysis: Functi
     }
     moduleSources = selected;
   }
+  const targets = options.databaseArtifacts ? generatedDirectories(options.schema!) : undefined;
+  const owner = targets ? header + "// Client for " + JSON.stringify(importPath(outDir, resolve(options.schema!))) + "\n" : header;
   const existing = await outputFiles(outDir);
   // Reject collisions before evaluating selected server modules or writing output.
   for (const module of Object.keys(moduleSources)) {
     assertModuleName(module);
     if (module.split("/").at(-1) === "index") throw new Error("Function module index is reserved for generated namespace entrypoints");
-    if (options.databaseArtifacts && ["_worker", "_host", "_client"].includes(module)) throw new Error(`Function module ${module} is reserved by the database generator`);
-    if (options.databaseSource && ["source", "_source"].includes(module)) throw new Error(`Function module ${module} is reserved for the shared source contract`);
+    if (targets && module.split("/")[0] === "createClient") throw new Error("createClient is reserved for the generated client factory");
     if (!options.database && (module === "types" || module === "functions" || module === "tables")) throw new Error(`Function module name conflicts with a generated schema output: ${module}.ts`);
   }
-  const namespaces = namespaceFiles(Object.keys(moduleSources));
-  for (const name of ["runtime.ts", "functions.json", ...(options.databaseArtifacts ? ["_worker.ts", "_worker.js", "_host.js", "_client.ts"] : []), ...(options.databaseSource ? ["source.ts", "_source.js", "_source.d.ts"] : []), ...namespaces.keys(), ...Object.keys(moduleSources).map(module => `${module}.ts`)]) {
+  const { namespaces, groups } = namespaceFiles(Object.keys(moduleSources));
+  for (const name of ["runtime.ts", ...(targets ? [] : ["functions.json"]), ...namespaces.keys(), ...Object.keys(moduleSources).map(module => `${module}.ts`)]) {
     await checkOutputPath(outDir, name);
-    if (existing.includes(name) && !ownsOutput(name, await Bun.file(resolve(outDir, name)).text())) {
+    if (existing.includes(name) && !ownsOutput(name, await Bun.file(resolve(outDir, name)).text(), owner)) {
       throw new Error(`Refusing to overwrite an authored file: ${name}`);
     }
   }
@@ -189,8 +190,18 @@ async function generateWithAnalysis(options: GenerationOptions, analysis: Functi
   const shapes = await compileFunctionShapes(sources, canonicalDeclarations, analysis);
   const files = new Map<string, string>();
   for (const [name, contents] of namespaces) files.set(name, contents);
-  if (options.databaseArtifacts) { files.set("_worker.ts", options.databaseArtifacts.worker); files.set("_worker.js", options.databaseArtifacts.bundle); files.set("_host.js", options.databaseArtifacts.host); }
-  if (options.databaseSource) { files.set("source.ts", options.databaseSource.wrapper); files.set("_source.js", options.databaseSource.bundle); files.set("_source.d.ts", options.databaseSource.declaration); }
+  const host = new Map<string, string>();
+  const shared = new Map<string, string>();
+  if (options.databaseArtifacts) {
+    host.set("worker.ts", options.databaseArtifacts.worker);
+    host.set("worker.js", options.databaseArtifacts.bundle);
+    host.set("host.js", options.databaseArtifacts.host);
+  }
+  if (options.databaseSource) {
+    shared.set("index.ts", options.databaseSource.wrapper);
+    shared.set("source.js", options.databaseSource.bundle);
+    shared.set("source.d.ts", options.databaseSource.declaration);
+  }
   const contracts: string[] = [];
   const manifest: Record<string, unknown> = Object.create(null);
   const limits = resolveLimits(options.limits);
@@ -251,17 +262,19 @@ async function generateWithAnalysis(options: GenerationOptions, analysis: Functi
     files.set(`${module}.ts`, `${lines.join("\n")}\n`);
   }
   const client = options.client === undefined ? undefined : clientConnection(options.client);
-  const binding = options.databaseSource ? "import { source as $database } from './source.ts'\n" : options.databaseExport === undefined ? "" : `import { ${validExportName(options.databaseExport) ? options.databaseExport : JSON.stringify(options.databaseExport)} as $database } from ${JSON.stringify(importPath(outDir, resolve(options.schema!)))}\n`;
+  const binding = targets ? `import { source as $database } from ${JSON.stringify(importPath(outDir, resolve(targets.shared, "index.ts")))}\n` : options.databaseExport === undefined ? "" : `import { ${validExportName(options.databaseExport) ? options.databaseExport : JSON.stringify(options.databaseExport)} as $database } from ${JSON.stringify(importPath(outDir, resolve(options.schema!)))}\n`;
   const fingerprint = new Bun.CryptoHasher("sha256").update(contracts.join("\n")).digest("hex");
   files.set("runtime.ts", `${header}\nimport { ${client ? "createBrowserRuntime" : "createRuntimeScope"}, valueCodec } from '@hulla/db/internal/client'\n${binding}\nexport const contracts = {\n${contracts.join(",\n")}\n} as const\n${client
     ? `const browser = createBrowserRuntime(contracts, ${JSON.stringify(client)}, { maxResponseBytes: ${maxOutputBytes + 2 * 1024 * 1024} })\nexport const { runtime, setAuth, setHeaders, dispose } = browser`
     : `export const runtime = createRuntimeScope(${binding ? `contracts, $database, ${JSON.stringify(fingerprint)}` : ""})\nexport const setAuth = runtime.setAuth.bind(runtime)`}\n`);
   if (options.databaseArtifacts) {
     const root = options.databaseArtifacts.rootModule;
-    files.set("_client.ts", `${header}
+    const entries = [...groups];
+    files.set("index.ts", `${namespaces.get("index.ts")}
 import { bindClientFunctions, createBrowserRuntime, type BrowserOptions } from '@hulla/db/internal/client'
 import { contracts } from './runtime.ts'
-import * as modules from './index.ts'
+${entries.map(([, path], i) => `import * as group${i} from ${JSON.stringify(path)}`).join("\n")}
+const modules = { ${entries.map(([key], i) => `[${JSON.stringify(key)}]: group${i}`).join(", ")} }
 ${root ? `const { ${JSON.stringify(root)}: root, ...groups } = modules\nconst references = { ...groups, ...root }` : 'const references = modules'}
 
 export function createClient(options: BrowserOptions) {
@@ -270,36 +283,38 @@ export function createClient(options: BrowserOptions) {
 }
 `);
   }
-  files.set("functions.json", JSON.stringify({ generatedBy: "@hulla/db", limits: resolveLimits(options.limits), functions: manifest }, null, 2) + "\n");
-  // Validate ownership of every output before any write; never replace authored files.
-  await mkdir(outDir, { recursive: true });
-  for (const name of files.keys()) {
-    if (
-      existing.includes(name) &&
-      !ownsOutput(name, await Bun.file(resolve(outDir, name)).text())
-    ) {
-      throw new Error(`Refusing to overwrite an authored file: ${name}`);
+  if (targets) for (const [name, contents] of files) files.set(name, owner + contents.slice(header.length));
+  (targets ? host : files).set("functions.json", JSON.stringify({ generatedBy: "@hulla/db", limits: resolveLimits(options.limits), functions: manifest }, null, 2) + "\n");
+  const outputs = [{ dir: outDir, files, owner }];
+  if (targets) outputs.push({ dir: targets.server, files: host, owner: header }, { dir: targets.shared, files: shared, owner: header });
+  // Verify every target before writing any file. Namespace cleanup below only
+  // removes client modules that belong to this particular entrypoint.
+  for (const output of outputs) {
+    for (const name of output.files.keys()) {
+      await checkOutputPath(output.dir, name);
+      const file = Bun.file(resolve(output.dir, name));
+      if (await file.exists() && !ownsOutput(name, await file.text(), output.owner)) {
+        throw new Error(`Refusing to overwrite an authored file or another database: ${file.name}`);
+      }
     }
   }
-  for (const [name, contents] of files) {
-    await mkdir(dirname(resolve(outDir, name)), { recursive: true });
-    await Bun.write(resolve(outDir, name), contents);
+  for (const output of outputs) {
+    for (const [name, contents] of output.files) {
+      const file = resolve(output.dir, name);
+      await mkdir(dirname(file), { recursive: true });
+      await Bun.write(file, contents);
+    }
   }
-  // Retire only generator-owned modules, not other files in the directory.
   for (const name of existing) {
-    if (
-      (name.endsWith(".ts") || name === "_source.js" || name === "_worker.js" || name === "_host.js") &&
-      !files.has(name) &&
-      !(await lstat(resolve(outDir, name))).isSymbolicLink() &&
-      (await Bun.file(resolve(outDir, name)).text()).startsWith(name === "_worker.js" ? workerBundleHeader : header)
-    ) {
-      await Bun.file(resolve(outDir, name)).delete();
-    }
+    const file = resolve(outDir, name);
+    if (!name.endsWith(".ts") || files.has(name) || (await lstat(file)).isSymbolicLink()) continue;
+    const contents = await Bun.file(file).text();
+    if (contents.startsWith(header) && ownsOutput(name, contents, owner)) await Bun.file(file).delete();
   }
 }
 
 /** Static ESM reexports preserve callable identity and keep native/handler code out of clients. */
-function namespaceFiles(modules: readonly string[]): Map<string, string> {
+function namespaceFiles(modules: readonly string[]) {
   const directories = new Map<string, Map<string, string>>([["", new Map()]]);
   const add = (directory: string, name: string, target: string) => {
     let entries = directories.get(directory);
@@ -317,16 +332,18 @@ function namespaceFiles(modules: readonly string[]): Map<string, string> {
       if (index < parts.length - 1) directory += `${name}/`;
     }
   }
-  return new Map([...directories].map(([directory, entries]) => [
+  const namespaces = new Map([...directories].map(([directory, entries]) => [
     `${directory}index.ts`,
     header + "\n" + [...entries].map(([name, target]) => `export * as ${validExportName(name) ? name : JSON.stringify(name)} from ${JSON.stringify(target)}`).join("\n") + "\n",
   ]));
+  return { namespaces, groups: directories.get("")! };
 }
 
-function ownsOutput(name: string, contents: string): boolean {
+function ownsOutput(name: string, contents: string, owner: string): boolean {
   if (contents.startsWith(schemaHeader)) throw new Error(`Function output conflicts with a generated schema file: ${name}`);
-  if (name === "_worker.js") return contents.startsWith(workerBundleHeader);
-  if (name !== "functions.json") return contents.startsWith(header);
+  if (name === "worker.js") return contents.startsWith(workerBundleHeader);
+  if (name !== "functions.json") return contents.startsWith(owner)
+    && (owner !== header || !contents.startsWith(header + "// Client for "));
   try { return JSON.parse(contents).generatedBy === "@hulla/db"; }
   catch { return false; }
 }

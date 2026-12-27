@@ -22,6 +22,7 @@ async function verifyExports(name: string, packageRoot: string, exports: unknown
   assert(exports && typeof exports === "object", `${name}: invalid export target`);
   for (const [condition, target] of Object.entries(exports)) {
     assert(condition !== "hulladb-source", `${name}: workspace export condition in archive`);
+    if (condition === "browser" && target === null) continue;
     await verifyExports(name, packageRoot, target);
   }
 }

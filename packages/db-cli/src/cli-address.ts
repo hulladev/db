@@ -62,7 +62,7 @@ function customAddress(value: string, current: ListenAddress, fixedHost: boolean
 async function chooseAddress(label: string, address: ListenAddress, options: AddressOptions): Promise<ListenAddress> {
   const { input, output } = options.streams ?? { input: process.stdin, output: process.stderr };
   if (!input.isTTY || !output.isTTY) {
-    throw new AddressConflict(`${label} address ${addressURL(address)} is in use. Choose another port in your config or use --studio-port for Studio. Run in a terminal to choose interactively.`);
+    throw new AddressConflict(`${label} address ${addressURL(address)} is in use. Use --port for the database service or --studio-port for Studio. Run in a terminal to choose interactively.`);
   }
   // readline supports cancellable input in both the Node CLI and Bun workers.
   const readline = createInterface({ input, output, terminal: true });

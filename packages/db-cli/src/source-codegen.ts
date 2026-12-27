@@ -36,7 +36,7 @@ export async function generateSource(source: string, exported: string, outDir: s
   if (!build.success || build.outputs.length !== 1) throw new TypeError(`Cannot generate shared schema source:\n${build.logs.map(log => log.message).join('\n')}`);
   const path = relative(outDir, source).split(sep).join('/');
   const specifier = path.startsWith('.') ? path : `./${path}`;
-  const wrapper = `${header}\nexport { default as source } from './_source.js'\n`;
+  const wrapper = `${header}\nexport { default as source } from './source.js'\n`;
   const types = `${header}\nimport type { DatabaseSource } from '@hulla/db'\nimport type { ${JSON.stringify(exported)} as Original } from ${JSON.stringify(specifier)}\n\ndeclare const source: DatabaseSource<typeof Original.schema>\nexport default source\nexport declare const engine: ${JSON.stringify(engine)}\n`;
   return { wrapper, bundle: header + await build.outputs[0]!.text(), declaration: types };
 }

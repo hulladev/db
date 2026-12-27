@@ -95,11 +95,11 @@ async function fixture() {
     await Bun.write(join(directory, "server.ts"), `export { primary } from ${JSON.stringify(serverSource)}\n`);
     await Bun.write(join(directory, "tasks.ts"), `export { byWorkspace, rename } from ${JSON.stringify(functionSource)}\n`);
     await generateDatabase(join(directory, "server.ts"));
-    const functions = await import(Bun.pathToFileURL(join(directory, "_generated/server/tasks.ts")).href) as {
+    const functions = await import(Bun.pathToFileURL(join(directory, "_generated/client/tasks.ts")).href) as {
       byWorkspace: QueryCallable<typeof definitions.byWorkspace>;
       rename: MutationCallable<typeof definitions.rename>;
     };
-    const { source } = await import(Bun.pathToFileURL(join(directory, "_generated/server/source.ts")).href) as { source: DatabaseSource<typeof primary.schema> };
+    const { source } = await import(Bun.pathToFileURL(join(directory, "_generated/shared/index.ts")).href) as { source: DatabaseSource<typeof primary.schema> };
     const device = defineSchema({ tasks: source.tables.tasks.omit("internalNotes").replica(), drafts: defineTable({ title: v.string() }) });
     peer = transport();
     const settings = { filename: join(directory, "device.sqlite"), sources: [{ database: source, url: peer.url, auth: { key: "alice" }, fetch: peer.fetch, reconnectDelayMs: 5, operationTimeoutMs: 100, confirmationTimeoutMs: 200 }] };

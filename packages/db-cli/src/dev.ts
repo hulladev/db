@@ -30,7 +30,7 @@ function relevant(directory: string, path: string, event: string): boolean {
 }
 
 /** Development-only supervisor. Each generation gets a fresh module cache. */
-export async function startDevelopment(configPath: string, studio?: StudioFlags): Promise<{ close(): Promise<void>; closed: Promise<void> }> {
+export async function startDevelopment(configPath: string, studio?: StudioFlags, servicePort?: number): Promise<{ close(): Promise<void>; closed: Promise<void> }> {
   if (typeof Bun === "undefined") throw new Error("hulla-db dev requires Bun. Use Node or Bun with hulla-db serve for generated applications.");
   const config = resolve(configPath), root = dirname(config);
   const studioToken = studio ? crypto.getRandomValues(Buffer.alloc(32)).toString("base64url") : undefined;
@@ -89,7 +89,7 @@ export async function startDevelopment(configPath: string, studio?: StudioFlags)
     const runtimeArguments = runtimeExportConditions().map(condition => `--conditions=${condition}`);
     const workerPath = Bun.fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./dev-worker.ts" : "./dev-worker.js", import.meta.url));
     try {
-      child = Bun.spawn([process.execPath, ...runtimeArguments, workerPath, config, JSON.stringify(studio ?? null), JSON.stringify(addresses)], {
+      child = Bun.spawn([process.execPath, ...runtimeArguments, workerPath, config, JSON.stringify(studio ?? null), JSON.stringify(addresses), JSON.stringify(servicePort ?? null)], {
         stdin: "inherit", stdout: "inherit", stderr: "inherit",
         env: { ...process.env, ...(studioToken ? { HULLADB_STUDIO_TOKEN: studioToken } : {}) },
         ipc(message: unknown, sender) {

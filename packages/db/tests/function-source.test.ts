@@ -54,8 +54,8 @@ test("lazy namespace barrels generate executable aliases and client-safe source 
     // The circular authoring imports do not require storage or catalogue evaluation.
     await generateDatabase(join(directory, "server.ts"));
     await generateDatabase(join(directory, "server.ts"));
-    const generated = join(directory, "_generated/server");
-    const { source } = await import(Bun.pathToFileURL(join(generated, "source.ts")).href);
+    const generated = join(directory, "_generated/client");
+    const { source } = await import(Bun.pathToFileURL(join(directory, "_generated/shared/index.ts")).href);
     expect((await preparedSchema(join(directory, 'server.ts'), 'sqlite'))?.schema).toBe(source.schema);
     await expect(preparedSchema(join(directory, 'server.ts'), 'postgres')).rejects.toThrow('requires a postgres');
     const rows = await initializeDatabase(schema, { filename: ":memory:" }); close = rows.close;
@@ -79,7 +79,7 @@ test("lazy namespace barrels generate executable aliases and client-safe source 
     expect(contents).not.toContain("UNSELECTED_FILE_EXECUTED");
     const check = new FunctionAnalysis();
     try {
-      const path = join(generated, "source.ts"); await check.open([path]);
+      const path = join(directory, "_generated/shared/index.ts"); await check.open([path]);
       const compiler = await check.project(path);
       expect(await compiler.program.getSemanticDiagnostics(path)).toEqual([]);
       expect(await compiler.program.getSemanticDiagnostics(join(directory, "server.ts"))).toEqual([]);
@@ -91,7 +91,7 @@ test("glob catalogues support CommonJS exports and omit unmatched files", async 
   const directory = await project("'./ops/*.cjs'", true);
   try {
     await generateDatabase(join(directory, "server.ts"));
-    const { ops } = await import(Bun.pathToFileURL(join(directory, "_generated/server/index.ts")).href);
+    const { ops } = await import(Bun.pathToFileURL(join(directory, "_generated/client/index.ts")).href);
     expect(typeof ops.drafts.list).toBe("function");
     const manifest = await Bun.file(join(directory, "_generated/server/functions.json")).json();
     expect(Object.keys(manifest.functions)).toEqual(["ops/drafts.list"]);
@@ -110,7 +110,7 @@ export const list = foreign.query(() => 'Foreign')
     try { await generateDatabase(join(directory, "server.ts")); } catch (error) { failure = error; }
     expect(failure).toBeInstanceOf(TypeError);
     expect((failure as Error).message).toContain("another schema");
-    expect(await Bun.file(join(directory, "_generated/server/runtime.ts")).exists()).toBe(false);
+    expect(await Bun.file(join(directory, "_generated/client/runtime.ts")).exists()).toBe(false);
     const empty = join(directory, "empty.ts");
     await Bun.write(empty, `import { schema } from './schema'
 import { sqlite } from '@hulla/db-sqlite'

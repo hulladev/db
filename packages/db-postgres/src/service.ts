@@ -53,7 +53,7 @@ export async function verifyServiceIdentity(verify: VerifyIdentity | undefined, 
 export async function startService(configPath: string, address?: { readonly host: string; readonly port: number }): Promise<{ url: string; close(): Promise<void>; closed: Promise<void> }> {
   const { config, schema, directory: generated, prepared } = await loadHostConfiguration(configPath);
   const connection = resolveDatabaseConnection(config.database.server, resolve(configPath));
-  const bundle = resolve(generated, prepared ? "_worker.js" : "worker.js");
+  const bundle = resolve(generated, "worker.js");
   let manifest: string;
   try {
     manifest = await readFile(resolve(generated, prepared ? "functions.json" : "client/functions.json"), "utf8");

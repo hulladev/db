@@ -8,7 +8,7 @@ import { preparedSchema } from './prepared-schema.ts';
 async function preparedHost(path: string) {
   const prepared = await preparedSchema(path, 'postgres');
   if (!prepared) return undefined;
-  const host = resolve(prepared.directory, '_host.js');
+  const host = resolve(prepared.directory, 'host.js');
   const contents = await readFile(host, 'utf8').catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') throw new Error('Missing database host settings; run hulla-db generate before hosting this entrypoint');
     throw error;

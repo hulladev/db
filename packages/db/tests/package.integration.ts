@@ -79,6 +79,6 @@ try {
   const generated = Bun.spawnSync([nodePath, "node_modules/@hulla/db-cli/dist/cli.js", "generate", "db.ts"],
     { cwd: generator, stdout: "inherit", stderr: "inherit" });
   assert.equal(generated.exitCode, 0);
-  await access(resolve(generator, "_generated/db/source.ts"));
+  await access(resolve(generator, "_generated/shared/db/index.ts"));
   console.log("Generation works with the installed compiler and Bun, without local PostgreSQL or packaged runtimes");
 } finally { await rm(scratch, { recursive: true, force: true }); }

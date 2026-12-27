@@ -15,6 +15,7 @@ let service: Awaited<ReturnType<typeof startService>> | undefined;
 let studio: StudioService | undefined;
 let cancelDatabaseRequest: (() => void) | undefined;
 const startup = new AbortController();
+const servicePort = JSON.parse(process.argv[5] ?? "null") as number | null;
 const addresses = JSON.parse(process.argv[4] ?? "{}") as DevelopmentAddresses;
 function remembered(kind: "service" | "studio", requested: ListenAddress): ListenAddress {
   const choice = addresses[kind];
@@ -40,7 +41,7 @@ try {
   await generateProject(path, config => {
     const schema = resolve(dirname(path), config.schema ?? 'db/schema.ts');
     process.send?.({ watch: [dirname(schema), ...(config.functions ? [resolve(dirname(path), config.functions)] : [])] });
-    const initial = remembered("service", { host: config.service?.host ?? "127.0.0.1", port: config.service?.port ?? 3001 });
+    const initial = remembered("service", { host: config.service?.host ?? "127.0.0.1", port: servicePort ?? config.service?.port ?? 3001 });
     return initial.port ? { url: developmentURL(initial) } : undefined;
   });
   const { config, schemaPath, schema: definition } = await loadHostConfiguration(path);
@@ -63,7 +64,7 @@ try {
       process.send?.({ database: true });
     });
   }
-  const requested = { host: config.service?.host ?? "127.0.0.1", port: config.service?.port ?? 3001 };
+  const requested = { host: config.service?.host ?? "127.0.0.1", port: servicePort ?? config.service?.port ?? 3001 };
   const initial = remembered("service", requested);
   cliOutput.success("Generated database entrypoints.");
   if (managed && !stopping) {

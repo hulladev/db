@@ -36,6 +36,20 @@ import * as functions from './drafts'
 export const db = postgres({ schema, ...settings, functions })`);
     process.env[key] = 'postgres://localhost/build_only';
     await generateDatabase(entry);
+    const clientPath = join(directory, '_generated/client/index.ts');
+    const client = await Bun.build({ entrypoints: [clientPath], target: 'browser', conditions: runtimeExportConditions() });
+    expect(client.success).toBe(true);
+    expect(await client.outputs[0]!.text()).not.toContain('build_only');
+    const rejected = await Bun.build({ entrypoints: [entry], target: 'browser', throw: false });
+    expect(rejected.success).toBe(false);
+    expect(String(rejected.logs)).toContain('@hulla/db-postgres');
+    // A named entry next to the default must survive regeneration of the default.
+    const sibling = join(directory, 'archive.ts');
+    await Bun.write(sibling, await Bun.file(entry).text());
+    await generateDatabase(sibling);
+    await generateDatabase(entry);
+    const archive = await import(Bun.pathToFileURL(join(directory, '_generated/client/archive/index.ts')).href);
+    expect(typeof archive.createClient).toBe('function');
     delete globals.hostCatalogueLoaded;
     process.env[key] = 'postgres://localhost/deployment';
     const { config, schema: hosted } = await loadHostConfiguration(entry);
@@ -43,7 +57,7 @@ export const db = postgres({ schema, ...settings, functions })`);
     expect(config.database.server).toEqual({ url: 'postgres://localhost/deployment', namespace: 'host_test' });
     expect(Object.keys(hosted.tables)).toEqual(['drafts']);
     // Hosting must not fall back to executing the application when its artifact is missing.
-    await Bun.file(join(directory, '_generated/server/_host.js')).delete();
+    await Bun.file(join(directory, '_generated/server/host.js')).delete();
     await expect(loadHostConfiguration(entry)).rejects.toThrow('run hulla-db generate');
   } finally {
     delete globals.hostCatalogueLoaded;
@@ -71,7 +85,7 @@ test("generated granular and namespace replica queries share callables, enforce 
     const config = join(directory, "db.config.ts");
     await Bun.write(config, `export default { schema: './server.ts', database: { server: { url: 'postgres://localhost/example' } } }\n`);
     await generateProject(config);
-    const outDir = join(directory, "_generated", "server");
+    const outDir = join(directory, "_generated", "client");
     await expect(loadHostConfiguration(join(directory, 'server.ts'))).rejects.toThrow('requires a postgres database');
     const granular = await import(Bun.pathToFileURL(join(outDir, "tasks.ts")).href) as { byWorkspace: QueryCallable<typeof byWorkspace> };
     const grouped = await import(Bun.pathToFileURL(join(outDir, "index.ts")).href);
@@ -85,7 +99,7 @@ test("generated granular and namespace replica queries share callables, enforce 
     expect(await granular.byWorkspace({ workspace: "alice" })).toEqual([expect.objectContaining({ title: "Public" })]);
     expect(JSON.stringify(await grouped.tasks.byWorkspace({ workspace: "alice" }), (_key, value) => typeof value === "bigint" ? value.toString() : value)).not.toContain("PRIVATE_COLUMN");
     await expect(Promise.resolve(granular.byWorkspace({ workspace: "bob" }))).rejects.toThrow("DATABASE_REPLICA_SERVER_GUARD");
-    const bundle = await Bun.build({ entrypoints: [join(outDir, "_client.ts")], target: "browser", conditions: runtimeExportConditions() });
+    const bundle = await Bun.build({ entrypoints: [join(outDir, "index.ts")], target: "browser", conditions: runtimeExportConditions() });
     expect(bundle.success).toBe(true);
     const contents = (await Promise.all(bundle.outputs.map(output => output.text()))).join("\n");
     expect(contents).not.toContain("DATABASE_REPLICA_SERVER_GUARD");

@@ -10,26 +10,25 @@
         "types": "./dist/worker.d.ts",
         "default": "./dist/worker.js"
       },
-      "browser": {
-        "hulladb-source": "./src/worker.ts",
-        "types": "./dist/worker.d.ts",
-        "default": "./dist/worker.js"
-      },
+      "browser": null,
       "hulladb-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
     "./server": {
+      "browser": null,
       "hulladb-source": "./src/server.ts",
       "types": "./dist/server.d.ts",
       "default": "./dist/server.js"
     },
     "./service": {
+      "browser": null,
       "hulladb-source": "./src/service.ts",
       "types": "./dist/service.d.ts",
       "default": "./dist/service.js"
     },
     "./internal/host": {
+      "browser": null,
       "hulladb-source": "./src/host-configuration.ts",
       "types": "./dist/host-configuration.d.ts",
       "default": "./dist/host-configuration.js"
