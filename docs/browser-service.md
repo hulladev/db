@@ -2,7 +2,7 @@
 
 For a PostgreSQL application, use the [adapter entrypoint](architecture.md#application-api)
 with a static operation catalogue. Start `hulla-db dev db/server.ts` for local
-development. The generated `_generated/server/_client` module exports `createClient`.
+development. The generated `_generated/client` module exports `createClient`.
 Pass it the service URL and credentials at the app boundary and use its typed
 `functions` in browser or mobile screens. Device SQLite is optional.
 

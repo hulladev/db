@@ -25,11 +25,13 @@ Selections use the same query implementation as embedded SQLite, including its [
 
 By default `d1` verifies the installed schema on first use. Opening an unused handle makes no D1 calls. The first selection checks the contract and fetches rows in one batch. A mismatch rejects the operation before returning data. Concurrent first reads must agree on the schema generation. A live snapshot or revision check includes verification in its metadata read. A write-first request verifies separately before its guarded batch.
 
+Provisioning stores a SHA-256 fingerprint of the schema for the installed generation. The first read checks this marker in the same snapshot. A missing or stale marker falls back to exact contract comparison. Migration advances the generation, so handles pinned to older schemas fail. Only the application's immutable fingerprint is cached across handles.
+
 Use `verify: "open"` for a readiness check or when you must detect a mismatch before other work starts. Code that previously relied on `await d1(...)` alone to verify connectivity or the schema should pass this option explicitly. `d1.initialize` always verifies during initialization.
 
 ## Ordered batches
 
-Return a nonempty tuple of table operations synchronously from `db.batch`. A named query can return a read batch. A mutation or trusted server handle can also write. All three SQL adapters preserve tuple positions, projections and result types.
+Return a tuple or mapped array of table operations synchronously from `db.batch`. For example, `await db.batch(q => keys.map(sku => q.select("offers").where({ sku }).unique()))` preserves key order. An empty array resolves to `[]` locally. A named query can return a read batch. A mutation or trusted server handle can also write. All three SQL adapters preserve tuple positions, projections and result types.
 
 ```ts
 import { defineSchema, defineTable, v } from "@hulla/db";
@@ -59,7 +61,7 @@ export async function offers(binding: D1Database) {
 }
 ```
 
-D1 compiles every item before dispatch. One native batch executes the statements in order under one schema guard. A cold write also needs the initial contract check. SQL errors roll back the batch. Each write that affects rows advances the revision and marks affected tables. A missed predicate returns zero or an empty result and later statements still run. In `discount`, the second statement reads the resulting price even if the update missed.
+D1 compiles every item before dispatch. One native batch executes the statements in order under one schema guard. A cold write also needs the initial contract check. SQL errors roll back the batch. A batch that changes rows advances the global revision once and marks the affected tables. A batch of misses leaves revisions unchanged. A missed predicate returns zero or an empty result and later statements still run. In `discount`, the second statement reads the resulting price even if the update missed.
 
 Use distinct builders from the callback. Nested batches, named calls and async callbacks cannot participate. JavaScript decoding, including the cardinality check in `unique()`, runs after D1 commits. A decoding error rejects the result and leaves committed writes intact. Use database constraints for invariants and avoid blind retries.
 
@@ -189,13 +191,19 @@ The version on this development branch binds receipts to logical commands so ret
 
 ## Generate Wrangler migrations
 
-`d1.migration(schema)` returns initial SQL. `d1.migration(nextSchema, previousSchema)` returns an additive upgrade bound to the exact previous contract. Keep both schema definitions in your migration tooling and save the generated SQL in a numbered Wrangler migration file.
+`await d1.migration(schema)` returns initial SQL. `await d1.migration(nextSchema, previousSchema)` returns an additive upgrade bound to the exact previous contract. Keep both schema definitions in your migration tooling and save the generated SQL in a numbered Wrangler migration file.
 
 ```ts
-await Bun.write("migrations/0002_offers.sql", d1.migration(nextSchema, previousSchema));
+import { d1 } from "@hulla/db-d1";
+import { schema as previousSchema } from "./schema-v1";
+import { schema as nextSchema } from "./schema-v2";
+
+await Bun.write("migrations/0002_offers.sql", await d1.migration(nextSchema, previousSchema));
 ```
 
 Run `wrangler d1 migrations apply <database> --local` in development. Before applying the reviewed files with `--remote`, back up the database, stop requests and drain streams using the old contract. Resume with the matching Worker after the migration commits. Each handle captures the installed schema generation when it first verifies the contract. Every read checks that generation in the same D1 snapshot, and every write checks it inside its atomic batch, including receipt recovery. An operation that races the migration either uses the old layout consistently or returns `schema_mismatch`. Active EventSource streams send a `schema-mismatch` event and close, allowing a fresh request to open the upgraded schema.
+
+Before upgrading number-mode integer columns, review the [bounds migration](../../docs/schema-migrations.md#number-mode-integer-bounds).
 
 If a development database was initialized before the schema guard was added, drain Workers running that prototype and run `d1.initialize` once with its installed schema before accepting traffic on the new provider. Generated upgrades also install the guard. Custom migration SQL must update the singleton metadata contract in place so the database trigger advances the generation.
 

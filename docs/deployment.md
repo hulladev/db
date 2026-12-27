@@ -105,7 +105,7 @@ mutation request IDs and its streaming fetch implementation.
 ```ts
 import { fetch } from 'expo/fetch'
 import { randomUUID } from 'expo-crypto'
-import { createClient } from './db/_generated/server/_client'
+import { createClient } from './db/_generated/client'
 
 export const api = createClient({ url: 'https://db.example.com', fetch, createRequestId: randomUUID }).functions
 ```

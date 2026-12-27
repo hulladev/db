@@ -242,8 +242,10 @@ SQLite supports scalar/JSON columns, defaults, codecs, UUIDs, scalar filters,
 ordering, CRUD, bulk writes, upserts and ungrouped aggregates. Exact `int64` values
 cross the driver boundary as decimal text. JSON predicates, insensitive/pattern
 matching, grouped aggregates, pagination and custom key handlers currently reject
-as unsupported. The transaction deadline defaults to five seconds; configure
-`transactionTimeoutMs` from 1 to 60000.
+as unsupported. The transaction deadline defaults to five seconds. Set
+`transactionTimeoutMs` from 1 to 60000. Direct batches check the deadline before
+each operation and before commit. A synchronous driver call may finish after
+the deadline, in which case the transaction rolls back. See [integer bounds](schema-migrations.md#number-mode-integer-bounds) before upgrading an existing file.
 
 ## Authoritative queries and readonly replicas
 
@@ -274,11 +276,11 @@ Authorization and row membership belong to the server handler. Replica queries
 return an actual selection of their declared source/projection; widened, mapped,
 forged or modified row arrays reject. Projections retain the primary key.
 
-Generate from a configured entrypoint, such as `db/server.ts`, to obtain
-`db/_generated/server`. Generation reads typed registrations and imports the inert
+Generate from a configured entrypoint, such as `db/server.ts`, to produce client, shared and
+server modules under `db/_generated`. Generation reads typed registrations and imports the inert
 schema and selected declarations, without importing application startup. Keep
 schemas exported from a separate authoring module. Generated browser bindings
-contain type-only handler imports; `_source.js` preserves schema codecs and omits
+contain type-only handler imports; `shared/source.js` preserves schema codecs and omits
 handlers, storage URLs and connection openers. Prepared hosting reads that metadata
 without running the initializer. Native managed workers still restrict handler
 code to supported computation/validation capabilities.
@@ -288,7 +290,7 @@ application code in initializer or handler modules.
 ```ts
 // db/device-schema.ts
 import { defineSchema, defineTable, v } from '@hulla/db'
-import { source as primary } from './_generated/server/source'
+import { source as primary } from './_generated/shared'
 
 export const schema = defineSchema({
   tasks: primary.tables.tasks.omit('internalNotes').replica(),
@@ -300,8 +302,8 @@ export const schema = defineSchema({
 // Device initialization
 import { sqlite } from '@hulla/db-sqlite'
 import { schema } from './db/device-schema'
-import { source as primary } from './db/_generated/server/source'
-import * as tasks from './db/_generated/server/tasks'
+import { source as primary } from './db/_generated/shared'
+import * as tasks from './db/_generated/client/tasks'
 
 const db = sqlite({
   schema,

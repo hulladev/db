@@ -94,9 +94,9 @@ second runtime or injected shutdown hook is necessary for this feature.
 ## Generation and remote sources
 
 Generation statically inspects an application entrypoint such as `db/server.ts`
-and emits `_generated/server` beside it. It imports the separate inert exported
+and writes [client, shared and server modules](architecture.md#generated-imports) beside it. It imports the separate inert exported
 schema and selected declarations without executing the eager initializer.
-`createClient({ url, ... })` from the generated `_client` module binds the
+`createClient({ url, ... })` from the generated `_generated/client` module binds the
 catalogue to an independent remote runtime and exposes `client.functions`. Browser
 output includes contracts and type-only handler imports. Generated granular and
 namespace references also support explicit binding to a device instance.

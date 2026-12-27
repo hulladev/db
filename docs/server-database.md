@@ -71,7 +71,7 @@ Managed local PostgreSQL runs only while `dev` is running; the generated server
 finds its connection relative to the config, including from a separate app process.
 Production requires an explicit URL or `DATABASE_URL`.
 
-Generation produces `_generated/server`, `functions`, `types`, `tables` and `client` beside
+Config-only generation produces `_generated/server`, `functions`, `types`, `tables` and `client` beside
 the schema. No listener or database connection starts during generation or import.
 Server connection settings and handler implementations are excluded from generated
 browser bindings.
@@ -455,7 +455,9 @@ statements. There are no implicit nested transactions or savepoints.
 
 Use `tx` inside the callback. Calling the root `db` there fails before execution;
 unrelated requests remain able to use it. A transaction handle cannot be used from
-another request or after its callback completes. Await all started database work
+another request or after its callback completes. You can return a builder directly,
+for example `await db.transaction(tx => tx.select('tasks').limit(20))`. The bridge
+resolves it inside the active callback scope. Await any other started work
 before returning. An unused lazy builder performs no work.
 
 Use `{ retries: 3 }` as the optional second argument to opt into up to three retries

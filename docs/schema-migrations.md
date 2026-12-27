@@ -106,3 +106,13 @@ fixture against its own PostgreSQL process, including backfills, generation fail
 and explicit external-database migrations.
 `make backup-test` runs the real backup/restore drill with an explicit privileged
 `HULLADB_OPERATIONS_TEST_URL` and matching PostgreSQL client tools.
+
+## Number-mode integer bounds
+
+Columns declared with `v.int64()` in number mode now enforce the JavaScript safe integer range in storage, including writes that return only counts. Tighter application bounds still apply. Use `v.int64({ mode: "bigint" })` for the full signed 64-bit range.
+
+Back up the database, drain old writers and check for values outside −9007199254740991 through 9007199254740991. Resolve them explicitly before switching readers. Keep the old binary and backup together for rollback.
+
+- PostgreSQL can add the bounds in a reviewed `migrate` plan. PostgreSQL validates existing rows before the contract advances. Preview with `--check`.
+- For SQLite, create a separate file with the new schema, copy the data while preserving keys and references, verify row counts and application invariants, then switch files. Preserve any pending device writes during the transition.
+- For D1, adding a constraint to an existing column needs a reviewed migration. Use the output of `await d1.migration(schema)` as the target definition. Copy into constrained tables and preserve indexes, triggers, revision state and receipts. Check the installed contract and advance it with its generation and fingerprint only after validation, in the same atomic migration. Test on a local copy. The additive generator cannot rebuild existing columns.

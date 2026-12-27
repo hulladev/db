@@ -43,6 +43,26 @@ device-only schema with its app until another consumer needs it. Enforce remote
 import boundaries with package exports and bundle checks so that server
 initializers, database credentials and handlers stay on the server.
 
+### Generated imports
+
+Run `hulla-db generate db/server.ts`. Import the database from your own
+`db/server.ts` in server code. Generated files have three destinations.
+
+| Destination | Consumer |
+| --- | --- |
+| `db/_generated/client` | `createClient` and typed operation references for application clients |
+| `db/_generated/shared` | Schema metadata and the `source` export for device replicas |
+| `db/_generated/server` | Host and worker artifacts loaded by deployment tooling |
+
+For a second entrypoint such as `db/archive.ts`, each destination gets an
+`archive` subdirectory. Config-only generation from `db.config.ts` keeps its
+existing entrypoints. When upgrading an entrypoint project, move aside the old
+generated directory, regenerate every entrypoint, switch imports and review the
+old files before removing them. Keep handwritten modules outside `_generated`.
+
+Use `hulla-db dev db/server.ts --port 0` to select an available service port.
+Both `dev` and `serve` accept `--port`. Studio has its own `--studio-port`.
+
 ### Application API
 
 Declare named queries and mutations once, import the catalogue at the instance
@@ -60,7 +80,7 @@ export const db = postgres({ schema, url: process.env.DATABASE_URL, functions: o
 
 ```ts
 // db/client.ts for a same-origin app, after hulla-db generate db/server.ts
-import { createClient } from './_generated/server/_client'
+import { createClient } from './_generated/client'
 
 export const client = createClient({ url: '/db', credentials: 'include' })
 export const api = client.functions
@@ -144,7 +164,7 @@ PostgreSQL negotiates the bridge protocol once per process before any connection
 
 ### Measuring statement costs
 
-In a local Miniflare run with a text primary key, one integer column and no secondary indexes, a warm projected update read seven rows and wrote three across four SQL statements. The application changed one row. The global and table revisions accounted for two writes. A stale conditional update with `affectedRows()` read four rows and wrote zero. Three prepared inserts in one batch wrote eight rows including index entries and both revisions. Prepared writes share one revision. Callback batches update revisions per successful write. Measurements vary with indexes, triggers, first writes and cascading relationships.
+In a local Miniflare run with a text primary key, one integer column and no secondary indexes, a warm projected update read seven rows and wrote three across four SQL statements. The application changed one row. The global and table revisions accounted for two writes. A stale conditional update with `affectedRows()` read four rows and wrote zero. Three prepared inserts in one batch wrote eight rows including index entries and both revisions. Prepared and callback batches each advance one global revision when rows change. Ten projected inserts in one callback batch took 13 top-level statements including the guard and revisions. With a provisioned fingerprint the cold selection guard returned 31 JSON bytes for 1, 30 and 100 tables in this fixture. Measurements vary with indexes, triggers, first writes and cascading relationships.
 
 Three independent D1 reads via [`db.batch`](../packages/db-d1/README.md#ordered-batches) took one binding call and four statements including verification. The corresponding individual reads take three calls and six statements. These counts describe the adapter's top-level SQL. They exclude work inside triggers.
 

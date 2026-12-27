@@ -38,7 +38,12 @@ transport implementation; they are validated when config/declarations load.
 Raising a payload budget may also require a larger worker heap, since decoded
 values, validation and output transformation use memory independently.
 
-Input/output bytes count uncompressed JSON-encoded function values without their
+For direct PostgreSQL operations the bridge counts serialized JSON operation
+and result values, excluding transport envelopes. Every statement in a batch
+uses the same budget. Interactive transactions accumulate bytes across calls
+and reject an overrun before committing writes.
+
+For managed functions, input/output bytes count uncompressed JSON-encoded function values without their
 protocol envelopes. Input is checked before input validators, extensions and the
 handler. Output is checked after output transformation and before mutation commit.
 Each live result has its own output check, rather than a lifetime byte allowance.
