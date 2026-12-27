@@ -115,10 +115,11 @@ try {
   assert(notices.includes("rquickjs-sys"), "QuickJS native notices missing");
   assert(notices.includes("ring"), "TLS native notices missing");
   await verifyDeclarations(consumer);
+  await verifyWorkerBundles();
   await mkdir(join(consumer, "db"));
   await Bun.write(join(consumer, "db/schema.ts"), `import { defineSchema, defineTable, v } from '@hulla/db/schema';\nimport {betterAuthTables} from '@hulla/db-better-auth/schema';\nexport default defineSchema({ ...betterAuthTables(), notes: defineTable({ title: v.string(), data: v.object({ rank: v.number() }) }) });\n`);
   await Bun.write(join(consumer, "db.config.ts"), `import {defineConfig} from '@hulla/db/config';\nexport default defineConfig({database:{server:{url:'postgresql://unused@127.0.0.1:1/unused'},client:{url:'https://database.example.com'}}});\n`);
-  await Bun.write(join(consumer, "db/notes.ts"), `import {query,mutation} from './_generated/functions';\nexport const list=query(ctx=>ctx.db.select('notes'));\nexport const create=mutation(ctx=>ctx.db.insert('notes',{title:'Packaged',data:{rank:1}}));\n`);
+  await Bun.write(join(consumer, "db/notes.ts"), `import {query,mutation} from './_generated/functions';\nexport const list=query(ctx=>ctx.db.select('notes'));\nexport const summary=query(({db})=>db.batch(q=>[q.select('notes',['title']),q.select('notes').aggregate(a=>({total:a.count()}))]));\nexport const create=mutation(ctx=>ctx.db.insert('notes',{title:'Packaged',data:{rank:1}}));\n`);
   command(["node", "node_modules/@hulla/db-cli/dist/cli.js", "generate"]);
   await cp(join(root, "scripts/release/consumer.ts.txt"), join(consumer, "consumer.ts"));
   await Bun.write(join(consumer, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "ES2023", module: "ESNext", moduleResolution: "Bundler", strict: true, skipLibCheck: true, noEmit: true, allowImportingTsExtensions: true }, include: ["consumer.ts", "db"] }));
@@ -140,3 +141,39 @@ try {
     ...["db", "db-sqlite", "db-postgres", "db-cli", `db-postgres-${platform}`].map(name => join(archives, `hulla-${name}-${version}.tgz`))], root);
   console.log("Installed native process and missing-asset recovery checks passed.");
 } finally { await rm(consumer, { recursive: true, force: true }); }
+
+// Build real consumers of the installed archives. Use the module graph to
+// identify leaked runtimes even when minification changes their symbol names.
+async function verifyWorkerBundles() {
+  for (const named of [false, true]) {
+    const mode = named ? "named" : "direct";
+    const entry = join(consumer, mode + ".ts");
+    const list = 'db.select("items").orderBy("title").limit(50)';
+    const bump = 'db.update("items", row => ({ version: row.version.add(1) })).where({ version: 1 }).returning(["version"])';
+    await Bun.write(entry, `
+import { defineSchema, defineTable, v } from "@hulla/db";
+import { d1 } from "@hulla/db-d1";
+const schema = defineSchema({ items: defineTable({ title: v.string(), version: v.int64() }) });
+${named ? `const list = schema.query(({ db }) => ${list});
+const bump = schema.mutation(({ db }) => ${bump});` : ""}
+export default { async fetch(req, env) {
+  const db = await d1({ schema, binding: env.DB${named ? ", functions: { list, bump }" : ""} });
+  return Response.json(req.method === "GET" ? await ${named ? "db.functions.list()" : list}
+    : await ${named ? "db.functions.bump()" : bump});
+} };
+`);
+    const build = await Bun.build({
+      entrypoints: [entry], target: "browser", minify: true, metafile: true,
+      define: { "process.env.NODE_ENV": '"production"' },
+    });
+    assert(build.success, String(build.logs));
+    assert.equal(build.outputs.length, 1);
+    for (const output of Object.values(build.metafile!.outputs)) {
+      for (const [file, input] of Object.entries(output.inputs)) {
+        if (input.bytesInOutput > 0) assert.doesNotMatch(file, /\/(db-postgres|db-cli)\/|\/(node-driver|bun-driver|client-storage|device-connection|remote)\.js$/);
+      }
+    }
+    const bytes = new Uint8Array(await build.outputs[0]!.arrayBuffer());
+    console.log(`D1 ${mode} Worker: ${bytes.length} bytes, ${Bun.gzipSync(bytes).length} gzip`);
+  }
+}

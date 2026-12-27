@@ -28,18 +28,26 @@ ${names.map((name, i) => `
 export const list${i} = schema.query(({ db }) => db.select("${name}", ["title"]).where({ done: false }).limit(5));
 export const add${i} = schema.mutation(({ db }) => db.insert("${name}", { title: "one", n: 0, done: false }).returning(["n"]));
 `).join("\n")}
+export const receive = schema.mutation(({ db }) => db.batch(q => [
+  q.insert("tasks0", { title: "batch", n: 1, done: true }).returning(["n"]),
+  q.select("tasks29", ["title"]),
+]));
 `);
     await compile(["catalogue.ts"], true);
     const emitted = Bun.file(join(cwd, "dist/catalogue.d.ts"));
     assert.doesNotMatch(await emitted.text(), /node_modules|import\(["'](?:\/|\.\.|[A-Za-z]:|@hulla\/db\/dist)/);
-    console.log(`30 tables, 60 operations, ${emitted.size} declaration bytes`);
+    console.log(`30 tables, 61 operations, ${emitted.size} declaration bytes`);
     await Bun.write(join(cwd, "consume.ts"), `
-import { schema, list0, add29 } from "./dist/catalogue";
+import { schema, list0, add29, receive } from "./dist/catalogue";
 import { d1 } from "@hulla/db-d1";
 import { sqlite } from "@hulla/db-sqlite";
 import { postgres } from "@hulla/db-postgres";
 const binding = { prepare(): never { throw Error() }, batch(): never { throw Error() } };
-const db = await d1({ schema, binding, functions: { list0, add29 } });
+const db = await d1({ schema, binding, functions: { list0, add29, receive } });
+const [item, rows] = await db.functions.receive();
+const values: [number, string] = [item.n, rows[0].title];
+// @ts-expect-error Batch positions must retain distinct result types.
+rows[0].n;
 const number: number = (await db.functions.add29()).n;
 const title: string = (await db.functions.list0())[0].title;
 // @ts-expect-error Declarations must preserve projections.

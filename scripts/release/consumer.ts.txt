@@ -1,4 +1,4 @@
-import { list, create } from './db/_generated/client/notes';
+import { list, create, summary } from './db/_generated/client/notes';
 import { useQuery as reactQuery, useMutation as reactMutation } from '@hulla/db-react';
 import { useQuery as vueQuery } from '@hulla/db-vue';
 import { createQuery as svelteQuery } from '@hulla/db-svelte';
@@ -22,3 +22,9 @@ export function svelteConsumer() { return svelteQuery(list).data?.[0]?.title; }
 export function solidConsumer() { return solidQuery(list)().data?.[0]?.title; }
 export type ListResult = Output<typeof list>;
 export type CreateInput = Input<typeof create>;
+
+export function readSummary([rows, summaryRow]: Output<typeof summary>) {
+  // @ts-expect-error The generated query must retain the selected fields.
+  rows[0]!.data;
+  return [rows[0]?.title, summaryRow.total] satisfies [string | undefined, number];
+}
