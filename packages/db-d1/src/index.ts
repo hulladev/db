@@ -1,9 +1,10 @@
 import { generation, installGuard, schemaGuard, schemaMismatch } from "./schema-guard.ts";
 import { authoritative, initialStatements, migration } from "./migration.ts";
+import { statementsFor } from "./statements.ts";
 import { liveQueries } from "./live.ts";
-import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, SchemaDefinition } from "@hulla/db";
+import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, StatementDatabase, SchemaDefinition } from "@hulla/db";
 import {
-  DatabaseError, MutationOperation, parsePatch, prepareInsert, transactionDatabase,
+  DatabaseError, MutationOperation, parsePatch, prepareInsert,
   type CompiledTable,
 } from "@hulla/db/internal/engine";
 import {
@@ -45,7 +46,7 @@ export interface D1Write<K = unknown> {
 }
 
 type Options<S extends SchemaDefinition, P extends Prepared> = { schema: S; binding: Binding<P>; liveCallLimit?: number };
-export interface D1DatabaseHandle<S extends SchemaDefinition> extends ReadDatabase<S> {
+export interface D1DatabaseHandle<S extends SchemaDefinition> extends StatementDatabase<S> {
   live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options?: { pollIntervalMs?: number; maxDurationMs?: number }): QueryHandle<T>;
   readonly prepare: {
     insert<T extends Table<S>>(name: T, input: Insert<S, T>): D1Write<Id<S, T>>;
@@ -114,17 +115,18 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
     return write(table, key, { ...statement, sql }, upsert ? "upsert" : "insert",
       Object.keys(table.fields).map(field => field === table.primaryKey || Object.hasOwn(input, field) ? field : undefined));
   }
-  const read = transactionDatabase(schema, false, operation => engine.operation(operation)) as ReadDatabase<S>;
+
   const head = { sql: `SELECT CAST(revision AS TEXT) AS revision FROM ${marker} WHERE id = 1 AND ${guard.predicate}`, parameters: guard.parameters };
   async function revision() {
     const [row] = await storage.execute(head.sql, head.parameters);
     if (typeof row?.revision !== "string") throw schemaMismatch();
     return row.revision;
   }
+  const { database, invalidate } = statementsFor(schema, engine, guard);
   const watch = liveQueries(schema, { execute: storage.execute, batch: guard.checkedBatch }, { sql: `SELECT CAST(revision AS TEXT) AS revision,
     (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${markers}) AS tables FROM ${marker} WHERE id=1 AND ${guard.predicate}`, parameters: guard.parameters }, liveCallLimit);
   return {
-    select: read.select,
+    ...database,
     live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
       return watch(query, options.pollIntervalMs ?? 2000, options.maxDurationMs ?? 300_000);
     },
@@ -168,12 +170,7 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
           }
           return prepared.statement;
         });
-        if (statements.length) statements.push({ sql: `UPDATE ${marker} SET revision = revision + 1 WHERE id = 1` });
-        const invalidations = statements.length ? [{
-          sql: `INSERT INTO ${markers} (name, revision) SELECT keys.value, meta.revision FROM json_each(?) AS keys, ${marker} AS meta WHERE meta.id=1
-            ON CONFLICT(name) DO UPDATE SET revision=excluded.revision`,
-          parameters: [JSON.stringify([...affected].map(name => engine.physical(engine.table(name))))],
-        }] : [];
+        const invalidations = statements.length ? invalidate(affected) : [];
         const requestId = options?.requestId;
         if (requestId === undefined) {
           if (statements.length) await guard.write([...statements, ...invalidations]);

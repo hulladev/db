@@ -63,21 +63,21 @@ export interface SelectQuery<R, T extends string = string, O = R, B = R>
   aggregate<A extends AggregateSelection>(select: (aggregates: Aggregates<R, T, B>) => A): DatabaseOperation<AggregateResult<A>>;
   groupBy<const G extends readonly [GroupKey<B> & keyof R, ...(GroupKey<B> & keyof R)[]]>(...fields: G): GroupedQuery<R, G[number], T, B>;
 }
-export interface WriteQuery<R, T extends string = string, O = R, B = R>
-  extends DatabaseOperation<O[]>, Where<R, WriteQuery<R, T, O, B>, T, B> {
-  returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): WriteQuery<R, T, Projected<R, P>, B>;
-  expectRows(expectation: RowExpectation): WriteQuery<R, T, O, B>;
+export interface WriteQuery<R, T extends string = string, O = R, B = R, Interactive extends boolean = true>
+  extends DatabaseOperation<O[]>, Where<R, WriteQuery<R, T, O, B, Interactive>, T, B> {
+  returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): WriteQuery<R, T, Projected<R, P>, B, Interactive>;
+  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => WriteQuery<R, T, O, B, Interactive>;
   affectedRows(): DatabaseOperation<number>;
 }
-export interface PendingWrite<R, T extends string = string, O = R, B = R>
-  extends Where<R, WriteQuery<R, T, O, B>, T, B> {
-  returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): PendingWrite<R, T, Projected<R, P>, B>;
-  expectRows(expectation: RowExpectation): PendingWrite<R, T, O, B>;
+export interface PendingWrite<R, T extends string = string, O = R, B = R, Interactive extends boolean = true>
+  extends Where<R, WriteQuery<R, T, O, B, Interactive>, T, B> {
+  returning<const P extends Projection<R>>(projection: P & ValidProjection<R, P>): PendingWrite<R, T, Projected<R, P>, B, Interactive>;
+  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => PendingWrite<R, T, O, B, Interactive>;
 }
-export interface InsertQuery<R, Bulk extends boolean = false, O = R, Targets extends readonly string[] = readonly string[], P = Partial<R>, Skip extends boolean = false, B = R, Stored = B> extends DatabaseOperation<Bulk extends true ? O[] : Skip extends true ? O | null : O> {
-  returning<const Selection extends Projection<R>>(projection: Selection & ValidProjection<R, Selection>): InsertQuery<R, Bulk, Projected<R, Selection>, Targets, P, Skip, B, Stored>;
-  onConflict<S extends boolean>(policy: (selector: ConflictSelector<R, P, Targets, B, Stored>) => ConflictPolicy<S>): InsertQuery<R, Bulk, O, Targets, P, S, B, Stored>;
-  expectRows(expectation: RowExpectation): InsertQuery<R, Bulk, O, Targets, P, Skip, B, Stored>;
+export interface InsertQuery<R, Bulk extends boolean = false, O = R, Targets extends readonly string[] = readonly string[], P = Partial<R>, Skip extends boolean = false, B = R, Stored = B, Interactive extends boolean = true> extends DatabaseOperation<Bulk extends true ? O[] : Skip extends true ? O | null : O> {
+  returning<const Selection extends Projection<R>>(projection: Selection & ValidProjection<R, Selection>): InsertQuery<R, Bulk, Projected<R, Selection>, Targets, P, Skip, B, Stored, Interactive>;
+  onConflict<S extends boolean>(policy: Interactive extends true ? (selector: ConflictSelector<R, P, Targets, B, Stored>) => ConflictPolicy<S> : never): InsertQuery<R, Bulk, O, Targets, P, S, B, Stored, Interactive>;
+  readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => InsertQuery<R, Bulk, O, Targets, P, Skip, B, Stored, Interactive>;
 }
 export interface ReadDatabase<S extends SchemaDefinition> {
   select<B extends BoundTableShape<S> & TableShape>(table: B): SelectQuery<Row<S, Extract<BoundName<B>, keyof S["tables"]>>, Extract<BoundName<B>, string>, BoundRow<S, B>, StorageRow<S, Extract<BoundName<B>, keyof S["tables"]>>>;
@@ -86,17 +86,19 @@ export interface ReadDatabase<S extends SchemaDefinition> {
     table: TableInput<S, T>, projection: P & ValidProjection<Row<S, NoInfer<T>>, P>,
   ): SelectQuery<Row<S, T>, T, Projected<Row<S, T>, P>, StorageRow<S, T>>;
 }
-export interface WriteDatabase<S extends SchemaDefinition> extends ReadDatabase<S> {
+/** Single-statement subset shared by transactions and request-scoped SQL adapters. */
+export type StatementDatabase<S extends SchemaDefinition> = WriteDatabase<S, false>;
+export interface WriteDatabase<S extends SchemaDefinition, Interactive extends boolean = true> extends ReadDatabase<S> {
   insert<T extends WritableTables<S>>(
     table: TableInput<S, T>, input: Insert<S, NoInfer<T>>,
-  ): InsertQuery<Row<S, T>, false, Row<S, T>, ConflictTargets<S["tables"][T]>, Patch<S, T>, false, StorageRow<S, T>, StorageIdentity<S, T>>;
+  ): InsertQuery<Row<S, T>, false, Row<S, T>, ConflictTargets<S["tables"][T]>, Patch<S, T>, false, StorageRow<S, T>, StorageIdentity<S, T>, Interactive>;
   insert<T extends WritableTables<S>>(
-    table: TableInput<S, T>, input: readonly Insert<S, NoInfer<T>>[],
-  ): InsertQuery<Row<S, T>, true, Row<S, T>, ConflictTargets<S["tables"][T]>, Patch<S, T>, false, StorageRow<S, T>, StorageIdentity<S, T>>;
+    table: TableInput<S, T>, input: Interactive extends true ? readonly Insert<S, NoInfer<T>>[] : never,
+  ): InsertQuery<Row<S, T>, true, Row<S, T>, ConflictTargets<S["tables"][T]>, Patch<S, T>, false, StorageRow<S, T>, StorageIdentity<S, T>, Interactive>;
   update<T extends WritableTables<S>>(
     table: TableInput<S, T>, patch: UpdateInput<Row<S, NoInfer<T>>, Patch<S, NoInfer<T>>, StorageRow<S, NoInfer<T>>, StorageIdentity<S, NoInfer<T>>>,
-  ): PendingWrite<Row<S, T>, T, Row<S, T>, StorageRow<S, T>>;
-  delete<T extends WritableTables<S>>(table: TableInput<S, T>): PendingWrite<Row<S, T>, T, Row<S, T>, StorageRow<S, T>>;
+  ): PendingWrite<Row<S, T>, T, Row<S, T>, StorageRow<S, T>, Interactive>;
+  delete<T extends WritableTables<S>>(table: TableInput<S, T>): PendingWrite<Row<S, T>, T, Row<S, T>, StorageRow<S, T>, Interactive>;
 }
 export interface QueryContext<S extends SchemaDefinition, I = unknown> {
   readonly db: ReadDatabase<S>;
@@ -107,9 +109,19 @@ export interface MutationContext<S extends SchemaDefinition, I = unknown> {
   readonly identity: I;
 }
 
+type RequestOperation = (operation: Record<string, unknown>, validate?: (result: unknown) => void) => Promise<unknown>;
+
 /** Private transaction transport. Applications receive typed databases, never this channel. */
-export function transactionDatabase<S extends SchemaDefinition>(
-  schema: S, writable: boolean, request: (operation: Record<string, unknown>, validate?: (result: unknown) => void) => Promise<unknown>,
+export function transactionDatabase<S extends SchemaDefinition>(schema: S, writable: boolean, request: RequestOperation) {
+  return createDatabase(schema, writable, request);
+}
+
+export function statementDatabase<S extends SchemaDefinition>(schema: S, request: RequestOperation): StatementDatabase<S> {
+  return createDatabase(schema, "statement", request) as StatementDatabase<S>;
+}
+
+function createDatabase<S extends SchemaDefinition>(
+  schema: S, writable: boolean | "statement", request: RequestOperation,
 ): ReadDatabase<S> | WriteDatabase<S> {
   const tables = new Map(compileSchema(schema).map(table => [table.name, table]));
   function table(name: string) {
@@ -206,16 +218,25 @@ export function transactionDatabase<S extends SchemaDefinition>(
     },
   };
   if (!writable) return Object.freeze(read);
+  // A single SQL statement cannot roll back after a JavaScript result check.
+  // Reject unsupported chains even for callers without TypeScript.
+  const expectation = writable === "statement"
+    ? () => { throw new TypeError("expectRows requires an interactive transaction"); }
+    : rowExpectation;
   return Object.freeze({
     ...read,
     insert(tableInput: TableInput<S, Tables<S>>, input: Insert<S, Tables<S>> | readonly Insert<S, Tables<S>>[]) {
       const name = resolveTable(tableInput) as Tables<S>;
       table(name);
       const bulk = Array.isArray(input);
+      if (bulk && writable === "statement") throw new TypeError("Use a batch for multiple inserts");
       const inputs = bulk ? input : [input];
       const values = inputs.map(value => encode(name, prepareInsert(schema, name, value, false)));
       const compiler = writeCompiler(table(name));
-      return insertion(input => projection(name, input), policy => compiler.conflict(policy), rowExpectation, async (selected, conflict, check) => {
+      return insertion(input => projection(name, input), policy => {
+        if (writable === "statement") throw new TypeError("Use a prepared upsert for conflict handling");
+        return compiler.conflict(policy);
+      }, expectation, async (selected, conflict, check) => {
         if (bulk && !values.length && !check) return [];
         const result = await request({ method: "insert", table: name, values: bulk ? values : values[0], ...(selected ? { projection: selected } : {}), ...(conflict ? { conflict } : {}) }, check);
         return bulk ? rows(name, result, selected) : result === null && conflict?.action.kind === "skip" ? null : stored(name, result, selected);
@@ -224,14 +245,14 @@ export function transactionDatabase<S extends SchemaDefinition>(
     update(input: Tables<S> | TableReference<S, Tables<S>>, patch: unknown) {
       const name = resolveTable(input);
       const values = writeCompiler(table(name)).update(patch);
-      return write(args => filter(name, args), input => projection(name, input), rowExpectation, async (filters, selected, check) => rows(name,
+      return write(args => filter(name, args), input => projection(name, input), expectation, async (filters, selected, check) => rows(name,
         await request({ method: "update", table: name, filters, values, ...(selected ? { projection: selected } : {}) }, check), selected),
         (filters, check) => affectedRows({ method: "update", table: name, filters, values }, check));
     },
     delete(input: Tables<S> | TableReference<S, Tables<S>>) {
       const name = resolveTable(input);
       table(name);
-      return write(args => filter(name, args), input => projection(name, input), rowExpectation, async (filters, selected, check) => rows(name,
+      return write(args => filter(name, args), input => projection(name, input), expectation, async (filters, selected, check) => rows(name,
         await request({ method: "delete", table: name, filters, ...(selected ? { projection: selected } : {}) }, check), selected),
         (filters, check) => affectedRows({ method: "delete", table: name, filters }, check));
     },

@@ -313,6 +313,21 @@ export class SQLiteEngine extends SQLiteLayout {
     return { sql: `INSERT INTO ${this.physical(table)} (${columns.join(", ")}) VALUES (${values.join(", ")})`, parameters };
   }
 
+  /** Compile a single write without opening a connection or reading rows first. */
+  mutationStatement(table: CompiledTable, operation: Record<string, unknown>): SQLiteStatement {
+    const filters = (operation.filters ?? []) as Predicate[];
+    if (operation.method === "update") return this.updateStatement(table, operation.values as Record<string, WriteExpression>, filters);
+    if (operation.method === "delete") {
+      const parameters: SQLiteValue[] = [];
+      const where = this.where(table, filters, parameters);
+      return { sql: `DELETE FROM ${this.physical(table)} WHERE ${where}`, parameters };
+    }
+    if (operation.method === "insert" && !Array.isArray(operation.values) && !operation.conflict) {
+      return this.insertStatement(table, this.prepareRow(table, operation.values as StoredRow));
+    }
+    throw new TypeError("Expected a single SQLite mutation");
+  }
+
   async operation(operation: Record<string, unknown>): Promise<unknown> {
     const table = this.table(operation.table as string);
     const filters = (operation.filters ?? []) as Predicate[];
@@ -322,13 +337,7 @@ export class SQLiteEngine extends SQLiteLayout {
     if (operation.method === "paginate") throw sqliteFailure("unsupported_query", "SQLite pagination is not supported yet; use an explicit key boundary and limit");
     if (operation.method === "aggregate") return this.aggregate(table, operation, filters);
     if (operation.method === "update" || operation.method === "delete") {
-      let statement: SQLiteStatement;
-      if (operation.method === "update") statement = this.updateStatement(table, operation.values as Record<string, WriteExpression>, filters);
-      else {
-        const parameters: SQLiteValue[] = [];
-        const where = this.where(table, filters, parameters);
-        statement = { sql: `DELETE FROM ${this.physical(table)} WHERE ${where}`, parameters };
-      }
+      const statement = this.mutationStatement(table, operation);
       if (operation.countOnly === true) return this.affectedRows(statement);
       return envelopes(await this.returning(table, statement, projection));
     }

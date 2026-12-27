@@ -33,6 +33,7 @@ export default {
     const sql = d1.migration(after, before);
     await env.DB.batch(sql.trimEnd().split("\n").map(line => env.DB.prepare(line)));
     return Response.json({
+      statement: await outcome(() => old.update("items", { title: "stale" }).where({ sku: "a" })),
       write: await outcome(() => old.batch([setTitle])),
       withReceipt: await outcome(() => old.batch([setTitle], { requestId: "stale" })),
       replay: await outcome(() => old.batch([seed], { requestId: "seed" })),

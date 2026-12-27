@@ -1,5 +1,5 @@
 /** Portable contracts used by optional engine packages. No native runtime imports. */
-export { transactionDatabase } from "../database.ts";
+export { statementDatabase, transactionDatabase } from "../database.ts";
 export type { WriteDatabase } from "../database.ts";
 export { DatabaseError, failStorageStartup } from "../error.ts";
 export { compileSchema, prepareInsert, parsePatch } from "../schema.ts";

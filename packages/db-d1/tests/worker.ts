@@ -5,6 +5,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 const offers = defineTable({ sku: v.string(), price: v.int64({ mode: "bigint" }) }, { primaryKey: "sku", keyGeneration: "none" });
 const schema = defineSchema({
   offers,
+  entries: defineTable({ owner: v.string(), title: v.string(), version: v.int64() }),
   notes: defineTable({ offer: v.id(offers, { onDelete: "cascade" }), label: v.string() }),
   audit: defineTable({ label: v.string() }),
 });
@@ -48,6 +49,28 @@ export default {
       return Response.json({ code: "unexpected_success" });
     }
     const db = await d1(options);
+    if (path === "/entry") {
+      const row = await db.insert("entries", { owner: "alice", title: "before", version: 1 }).returning(["id"]);
+      return Response.json(row);
+    }
+    if (path === "/edit" || path === "/foreign") {
+      const id = new URL(request.url).searchParams.get("id")!;
+      const owner = path === "/edit" ? "alice" : "bob";
+      const changed = await db.update("entries", current => ({ title: "after", version: current.version.add(1) }))
+        .where({ id, owner, version: 1 }).returning(["title", "version"]);
+      return Response.json(changed);
+    }
+    if (path === "/remove") {
+      const count = await db.delete("entries").where({ owner: "alice", version: 2 }).affectedRows();
+      return Response.json(count);
+    }
+    if (path === "/unsupported") {
+      try {
+        // @ts-expect-error JavaScript callers must also fail before a write.
+        await db.delete("entries").where(true).expectRows(0).affectedRows();
+      } catch (error) { return Response.json(error instanceof TypeError); }
+      return Response.json(false);
+    }
     if (path.startsWith("/authorized")) {
       const limited = path === "/authorized-reconnect" ? await d1({ ...options, liveCallLimit: 1 }) : db;
       return liveResponse(request, {
@@ -104,7 +127,7 @@ export default {
       if (path === "/attach") await db.batch([db.prepare.insert("notes", { offer: "alpha", label: "attached" })]);
       if (path === "/audit") await db.batch([db.prepare.insert("audit", { label: "unrelated" })]);
       if (path === "/change-price") await db.batch([db.prepare.update("offers", "alpha", { price: 37n })]);
-      if (path === "/cascade") await db.batch([db.prepare.delete("offers", "alpha")]);
+      if (path === "/cascade") await db.delete("offers").where({ sku: "alpha" });
       if (path === "/seed") await db.batch([db.prepare.insert("offers", a)], { requestId: "seed" });
       if (path === "/conflict") await db.batch([db.prepare.delete("offers", "alpha")], { requestId: "seed" });
       if (path === "/rollback") await db.batch([db.prepare.update("offers", "alpha", { price: 42n }), db.prepare.insert("offers", a)], { requestId: "retry" });

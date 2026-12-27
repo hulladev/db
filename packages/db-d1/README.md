@@ -23,6 +23,39 @@ const offers = await db.select("offers").where("price", "<", 2500n);
 
 Selections use the same query implementation as embedded SQLite, including its [query limitations](../../docs/sqlite.md).
 
+## Use one statement across adapters
+
+Accept `ReadDatabase<typeof schema>` for reads and `StatementDatabase<typeof schema>` for single-statement writes. A trusted SQLite or PostgreSQL mutation handler can pass its scoped `ctx.db`. A Worker passes the handle opened for the current request. Derive the owner from verified identity and validate the user's changes before calling the operation.
+
+```ts
+import { defineSchema, defineTable, v, type StatementDatabase } from "@hulla/db";
+import { d1 } from "@hulla/db-d1";
+
+const schema = defineSchema({
+  entries: defineTable({ owner: v.string(), title: v.string(), version: v.int64() }),
+});
+type Env = { DB: Parameters<typeof d1>[0]["binding"] };
+type Edit = { id: string; version: number; title: string };
+
+function rename(db: StatementDatabase<typeof schema>, owner: string, edit: Edit) {
+  return db.update("entries", current => ({
+    title: edit.title, version: current.version.add(1),
+  })).where({ id: edit.id, owner, version: edit.version }).returning(["id", "version"]);
+}
+
+export async function renameOnWorker(env: Env, owner: string, edit: Edit) {
+  const db = await d1({ schema, binding: env.DB });
+  const [changed] = await rename(db, owner, edit);
+  return changed ?? null;
+}
+```
+
+A missing, unauthorized or stale entry produces the same empty result and leaves revisions unchanged. Use `.affectedRows()` instead of `.returning(...)` when only the count matters. Updates and deletes require `.where(...)`. Use `.where(true)` only for intentional whole-table changes. Single inserts return one row and accept a projection.
+
+Each statement commits independently. The [D1 batch](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch) includes the schema guard, write and revision updates in one binding call. Use native tables for these statements. SQLite `INSTEAD OF` view triggers do not contribute to direct change counts. Keep multi-write atomicity, upserts and retry receipts on the explicit prepared batch API. D1 rejects interactive expectations, bulk inserts and conflict callbacks on the statement builder before execution. Checking the result in JavaScript cannot roll back a committed statement.
+
+## Prepared batches
+
 Preparation validates inputs and exposes the row's key on the command. A batch commits its inserts, primary-key upserts, updates and deletes in order with one revision increment. Upserts take a complete insert record and require an explicit primary key. Commands belong to their originating handle. D1 limits apply to the whole atomic operation.
 
 A request ID records a durable receipt in the same commit, including for an empty batch. An empty batch leaves the revision unchanged. Reusing the ID with the same ordered commands, logical fields and encoded values recovers success after an ambiguous response. Reusing it for different commands raises a conflict. For a retry across requests, use stable application keys and reconstruct the same commands in the same order. Scope request IDs to the authorized caller or import. The application owns the receipt retention period and the retry window. New receipts record their insertion time in the internal receipt table’s `created_at` column as Unix seconds.
@@ -38,7 +71,7 @@ A live query takes one Hulla selection. D1 reads the result and revision in one 
 
 Pass the request’s abort signal when subscribing or unsubscribe when the consumer disconnects. The handle budgets up to 32 live D1 calls per request by default, including revision checks and snapshot batches. Set `liveCallLimit` when opening the handle to adjust the budget to your Workers plan and the rest of the request’s D1 usage. Each observed query also has a lifetime of five minutes by default, configurable through `maxDurationMs`. The available Worker request budget can be smaller if other code uses D1 in the same request. When a limit is reached, the affected subscriptions emit a `live_reconnect` error and stop polling. The `liveResponse` helper closes the stream at that boundary. A browser EventSource reconnects with a new request and receives the latest snapshot. Use a D1 session binding when opting into read replicas and pass bookmarks across requests to preserve session consistency.
 
-Initialization provisions the schema explicitly and verifies the stored contract on subsequent opens. Schema upgrades require an explicit migration. The D1 mutation API accepts prepared batches. Existing JavaScript mutation handlers with interactive transaction callbacks require an embedded SQLite or PostgreSQL connection.
+Initialization provisions the schema explicitly and verifies the stored contract on subsequent opens. Schema upgrades require an explicit migration. D1 supports independent statements and atomic prepared batches. Existing JavaScript mutation handlers with interactive transaction callbacks require an embedded SQLite or PostgreSQL connection.
 
 ## Serve an authorized live query
 

@@ -13,6 +13,7 @@ feature needs persistent offline storage.
 | Data | Storage | Behavior |
 | --- | --- | --- |
 | Main application data | PostgreSQL on the server | Authoritative records, server-verified identity and shared access. |
+| Worker-owned application data | Cloudflare D1 | Request-scoped typed selections, conditional statements and prepared atomic batches. See the [D1 adapter](../packages/db-d1/README.md). |
 | Device-owned data | Optional SQLite on the device | Private logs, drafts or scratch data stay in that installation. A fully local app can store all its data here. |
 | Shared data needed offline | Optional SQLite on the device plus PostgreSQL on the server | Explicit readonly replica coverage and opt-in queued server mutations. The server remains authoritative. |
 | Server data for an app that chooses embedded storage | SQLite on the server | The same TypeScript instance API in a standalone server. Managed SQLite HTTP hosting has a separate delivery gate. |

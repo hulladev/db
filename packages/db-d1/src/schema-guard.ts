@@ -41,7 +41,8 @@ export function schemaGuard(storage: SQLiteBatchExecutor, epoch: string) {
       return rows;
     },
     async write(statements: readonly SQLiteStatement[]) {
-      await checkedBatch([assertWrite, ...statements]);
+      const [, ...results] = await checkedBatch([assertWrite, ...statements]);
+      return results;
     },
     checkedBatch,
   };

@@ -110,6 +110,24 @@ test("D1 mutations commit atomically, deduplicate retries and refresh live queri
   } finally { await pair.cancel(); }
 });
 
+test("owner and version predicates admit one writer without invalidating missed writes", async t => {
+  const { call } = await setupWorker(t, "tests/worker.ts");
+  const json = async path => (await call(path)).json();
+  await call("/init");
+  const entry = await json("/entry");
+  assert.deepEqual(Object.keys(entry), ["id"]);
+  assert.equal(await json("/unsupported"), true);
+  assert.deepEqual(await json("/foreign?id=" + entry.id), []);
+  assert.equal((await json("/list")).revision, "1");
+  const edit = () => json("/edit?id=" + entry.id);
+  const responses = await Promise.all([edit(), edit()]);
+  assert.deepEqual(responses.flat(), [{ title: "after", version: 2 }]);
+  assert.equal((await json("/list")).revision, "2");
+  assert.equal(await json("/remove"), 1);
+  assert.equal(await json("/remove"), 0);
+  assert.equal((await json("/list")).revision, "3");
+});
+
 test("Wrangler migration SQL preserves rows, keys, foreign keys, 64-bit defaults and retry receipts", async t => {
   const { mf, call } = await setupWorker(t, "tests/migrations.ts");
   const binding = await mf.getD1Database("DB");
@@ -157,7 +175,7 @@ test("an in-flight Worker cannot read, write, or recover receipts through a reor
   try {
     assert.match((await stream.read()).value, /"title":"original"/);
     const results = await (await call("/migrate")).json();
-    assert.deepEqual(results, Object.fromEntries(["write", "withReceipt", "replay", "emptyReceipt", "empty", "read", "live", "revision"].map(key => [key, "schema_mismatch"])));
+    assert.deepEqual(results, Object.fromEntries(["write", "statement", "withReceipt", "replay", "emptyReceipt", "empty", "read", "live", "revision"].map(key => [key, "schema_mismatch"])));
     assert.equal((await stream.read()).value, "event: schema-mismatch\ndata: null\n\n");
     assert.equal((await stream.read()).done, true);
     assert.deepEqual(await (await call("/current")).json(), { rows: [{ sku: "a", title: "original", category: "game" }], revision: "2" });
