@@ -23,7 +23,9 @@ const offers = await db.select("offers").where("price", "<", 2500n);
 
 Selections use the same query implementation as embedded SQLite, including its [query limitations](../../docs/sqlite.md).
 
-By default `d1` checks the installed contract during open. Use `d1({ schema, binding: env.DB, verify: "first-use" })` for request handlers that usually start with a read. The first selection checks the contract and fetches rows in a single batch. Mismatches reject the operation before returning data. Concurrent first reads must agree on the generation. Writes, live subscriptions and revision checks still verify before first use. Initialization always verifies on open.
+By default `d1` verifies the installed schema on first use. Opening an unused handle makes no D1 calls. The first selection checks the contract and fetches rows in one batch. A mismatch rejects the operation before returning data. Concurrent first reads must agree on the schema generation. A live snapshot or revision check includes verification in its metadata read. A write-first request verifies separately before its guarded batch.
+
+Use `verify: "open"` for a readiness check or when you must detect a mismatch before other work starts. Code that previously relied on `await d1(...)` alone to verify connectivity or the schema should pass this option explicitly. `d1.initialize` always verifies during initialization.
 
 ## Named queries and mutations
 
@@ -116,7 +118,7 @@ A live query takes one Hulla selection. D1 reads the result and revision in one 
 
 Pass the request’s abort signal when subscribing or unsubscribe when the consumer disconnects. The handle budgets up to 32 live D1 calls per request by default, including revision checks and snapshot batches. Set `liveCallLimit` when opening the handle to adjust the budget to your Workers plan and the rest of the request’s D1 usage. Each observed query also has a lifetime of five minutes by default, configurable through `maxDurationMs`. The available Worker request budget can be smaller if other code uses D1 in the same request. When a limit is reached, the affected subscriptions emit a `live_reconnect` error and stop polling. The `liveResponse` helper closes the stream at that boundary. A browser EventSource reconnects with a new request and receives the latest snapshot. Use a D1 session binding when opting into read replicas and pass bookmarks across requests to preserve session consistency.
 
-Initialization provisions the schema explicitly and verifies the stored contract on subsequent opens. Schema upgrades require an explicit migration. D1 supports independent statements and atomic prepared batches. Existing JavaScript mutation handlers with interactive transaction callbacks require an embedded SQLite or PostgreSQL connection.
+Initialization provisions the schema explicitly and verifies the stored contract on subsequent initializations. Schema upgrades require an explicit migration. D1 supports independent statements and atomic prepared batches. Existing JavaScript mutation handlers with interactive transaction callbacks require an embedded SQLite or PostgreSQL connection.
 
 ## Serve an authorized live query
 

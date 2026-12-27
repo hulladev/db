@@ -13,7 +13,8 @@ export const schemaMismatch = () => new DatabaseError({ code: "schema_mismatch",
 
 export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
   const predicate = `${generation}=CAST(? AS INTEGER)`;
-  const inspect = { sql: `SELECT contract, CAST(${generation} AS TEXT) AS epoch FROM _hulla_d1_meta WHERE id=1` };
+  const contractFields = `contract, CAST(${generation} AS TEXT) AS epoch`;
+  const inspect = { sql: `SELECT ${contractFields} FROM _hulla_d1_meta WHERE id=1` };
   let epoch: string | undefined;
   let verifying: Promise<void> | undefined;
   function accept(meta: SQLiteRecord | undefined) {
@@ -31,7 +32,7 @@ export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
   }
   async function ready(initialize = false) {
     if (epoch === undefined) await (verifying ??= verify(initialize).finally(() => { verifying = undefined; }));
-    return { predicate, parameters: [epoch!] };
+    return epoch!;
   }
 
   async function checkedBatch(statements: readonly SQLiteStatement[], beforeDiagnostic?: () => void) {
@@ -47,8 +48,29 @@ export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
     }
   }
 
+  // A live snapshot already reads metadata. Include the contract in that read
+  // until a generation is pinned, so verification costs no extra binding call.
+  async function head(includeTables: boolean, selection?: SQLiteStatement, beforeDiagnostic?: () => void) {
+    const pinned = epoch;
+    const tables = includeTables
+      ? `, (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${revisions}) AS tables` : "";
+    const fields = `CAST(revision AS TEXT) AS revision${tables}`;
+    const statement = pinned === undefined
+      ? { sql: `SELECT ${fields}, ${contractFields} FROM _hulla_d1_meta WHERE id=1`, parameters: [] }
+      : { sql: `SELECT ${fields} FROM _hulla_d1_meta WHERE id=1 AND ${predicate}`, parameters: [pinned] };
+    const [metadata, rows] = selection
+      ? await checkedBatch([statement, selection], beforeDiagnostic)
+      : [await storage.execute(statement.sql, statement.parameters)];
+    const row = metadata?.[0];
+    if (pinned === undefined) accept(row);
+    if (typeof row?.revision !== "string") throw schemaMismatch();
+    return { revision: row.revision, tables: row.tables, rows };
+  }
+
   return {
-    ready, checkedBatch,
+    ready,
+    async revision() { return (await head(false)).revision; },
+    liveHead: (selection?: SQLiteStatement, beforeDiagnostic?: () => void) => head(true, selection, beforeDiagnostic),
     async read(statement: SQLiteStatement) {
       // A cold read checks the complete contract in the very same snapshot.
       // Concurrent first reads must agree on the pinned schema generation.
@@ -61,7 +83,7 @@ export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
       return rows;
     },
     async write(statements: readonly SQLiteStatement[]) {
-      const { parameters } = await ready();
+      const parameters = [await ready()];
       // An invalid metadata ID aborts the entire batch if a migration raced the write.
       const assertion = { sql: `INSERT INTO _hulla_d1_meta(id, contract, revision) SELECT 0, '', 0 WHERE ${generation} IS NOT CAST(? AS INTEGER)`, parameters };
       const [, ...results] = await checkedBatch([assertion, ...statements]);

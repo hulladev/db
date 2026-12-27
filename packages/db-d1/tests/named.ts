@@ -46,8 +46,17 @@ export default {
       if (await db.functions.restricted() !== 0) throw new Error("Unexpected initial rows");
       return Response.json(await db.functions.tasks.list());
     }
+    if (path === "/cold-live") {
+      const db = await d1({ ...options, liveCallLimit: 1 });
+      const rows = await db.live(q => q.select("tasks"));
+      return Response.json({ calls, rows });
+    }
+    if (path === "/cold-revision") {
+      const db = await d1(options);
+      return Response.json({ calls, revision: await db.revision() });
+    }
     if (path === "/first-use") {
-      const db = await d1({ ...options, verify: "first-use" });
+      const db = await d1(options);
       const first = await db.functions.tasks.list();
       const second = await db.select("tasks");
       return Response.json({ calls, first, second });
@@ -85,7 +94,7 @@ export default {
         rejectedHandlers,
         unauthorized: await rejected(() => reader.functions.restricted()),
         invalidInput: await rejected(() => db.functions.tasks.create({ title: "" })),
-        batches: calls.filter(count => count > 1),
+        calls: [...calls],
         rows: await db.functions.tasks.list(),
         revision: await db.revision(),
       });

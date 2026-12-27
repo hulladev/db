@@ -128,7 +128,7 @@ The [PostgreSQL compiler](../crates/hulladb_postgres/src/managed/compiler.rs) us
 
 Use `execution: "statement"` on a static catalogue of synchronous direct-return handlers. Supply input validators as usual. The runtime validates inputs before dispatch and rejects foreign builders or additional operation roots. The instance keeps subscriptions, invalidations and lifecycle management. Limits on interactive callbacks do not time out input validators in statement mode. Keep validation bounded and free of external side effects. Remote managed handlers keep their own authorization and transaction policy.
 
-On embedded SQLite, standalone reads and simple single inserts use SQLite's implicit transaction. Updates, deletes, conflict handling, bulk inserts and pre-commit checks retain explicit rollback. On D1, named handlers always follow the statement contract. `verify: "first-use"` combines the first ordinary selection and contract check in one batch. A write-first request still verifies before writing.
+On embedded SQLite, standalone reads and simple single inserts use SQLite's implicit transaction. Updates, deletes, conflict handling, bulk inserts and pre-commit checks retain explicit rollback. On D1, named handlers always follow the statement contract. The default `verify: "first-use"` combines the first ordinary selection and contract check in one batch. Use `verify: "open"` for readiness checks that must fail before any operations are submitted. A write-first request still verifies before writing.
 
 ## Declarations and application instances
 

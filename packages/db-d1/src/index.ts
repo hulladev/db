@@ -1,4 +1,4 @@
-import { schemaGuard, schemaMismatch } from "./schema-guard.ts";
+import { schemaGuard } from "./schema-guard.ts";
 import { authoritative, initialStatements, migration } from "./migration.ts";
 import { statementsFor } from "./statements.ts";
 import { liveQueries } from "./live.ts";
@@ -48,7 +48,7 @@ export interface D1Write<K = unknown> {
 type Options<S extends SchemaDefinition, P extends Prepared, F extends StatementCatalogue> = {
   schema: S;
   binding: Binding<P>;
-  /** Defer contract verification to the first operation. Initialization always verifies. */
+  /** Defaults to "first-use". Use "open" to fail fast. Initialization always verifies. */
   verify?: "open" | "first-use";
   liveCallLimit?: number;
   functions?: F;
@@ -69,7 +69,7 @@ export interface D1DatabaseHandle<S extends SchemaDefinition, F extends Statemen
 }
 
 async function open<S extends SchemaDefinition, P extends Prepared, const F extends StatementCatalogue = {}>(
-  { schema, binding, verify = "open", liveCallLimit = 32, functions, identity = null }: Options<S, P, F>, initialize: boolean,
+  { schema, binding, verify = "first-use", liveCallLimit = 32, functions, identity = null }: Options<S, P, F>, initialize: boolean,
 ): Promise<D1DatabaseHandle<S, F>> {
   authoritative(schema);
   if (verify !== "open" && verify !== "first-use") throw new TypeError("Invalid D1 verification mode");
@@ -92,7 +92,6 @@ async function open<S extends SchemaDefinition, P extends Prepared, const F exte
   }
   const guard = schemaGuard(storage, compiler.contract);
   if (initialize || verify === "open") await guard.ready(initialize);
-  const markers = "_hulla_d1_table_revisions";
   // Bind a receipt to logical field names and wire values, which survive physical column renames.
   type Command = { table: CompiledTable; statement: SQLiteStatement; method: string; fields: (string | undefined)[] };
   const commands = new WeakMap<D1Write, Command>();
@@ -121,25 +120,15 @@ async function open<S extends SchemaDefinition, P extends Prepared, const F exte
       Object.keys(table.fields).map(field => field === table.primaryKey || Object.hasOwn(input, field) ? field : undefined));
   }
 
-  async function revision() {
-    const { predicate, parameters } = await guard.ready();
-    const [row] = await storage.execute(`SELECT CAST(revision AS TEXT) AS revision FROM ${marker} WHERE id = 1 AND ${predicate}`, parameters);
-    if (typeof row?.revision !== "string") throw schemaMismatch();
-    return row.revision;
-  }
+  const { revision } = guard;
   const statements = statementsFor(schema, compiler, guard);
   const { database, invalidate } = statements;
-  const liveHead = async () => {
-    const { predicate, parameters } = await guard.ready();
-    return { sql: `SELECT CAST(revision AS TEXT) AS revision,
-      (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${markers}) AS tables FROM ${marker} WHERE id=1 AND ${predicate}`, parameters };
-  };
   let watch: ReturnType<typeof liveQueries<S>> | undefined;
   return {
     ...database,
     functions: bound,
     live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
-      watch ??= liveQueries(schema, compiler, { execute: storage.execute, batch: guard.checkedBatch }, liveHead, liveCallLimit);
+      watch ??= liveQueries(schema, compiler, guard.liveHead, liveCallLimit);
       return watch(query, options.pollIntervalMs ?? 2000, options.maxDurationMs ?? 300_000);
     },
     prepare: {

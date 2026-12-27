@@ -1,12 +1,12 @@
-import { schemaMismatch, type schemaGuard } from "./schema-guard.ts";
+import type { schemaGuard } from "./schema-guard.ts";
 import type { DatabaseOperation, QueryHandle, ReadDatabase, SchemaDefinition } from "@hulla/db";
 import { isWrite, DatabaseError, QueryOperation, readonlyResult, transactionDatabase } from "@hulla/db/internal/engine";
-import { executeRead, type SQLiteCompiler, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
+import { executeRead, type SQLiteCompiler } from "@hulla/db-sqlite/internal/statements";
 
 type Head = { revision: string; tables: Record<string, string> };
-function readHead(row: SQLiteRecord | undefined): Head {
-  if (!row) throw schemaMismatch();
-  if (typeof row.revision !== "string" || typeof row.tables !== "string") throw new Error("Missing D1 query snapshot");
+type LiveHead = ReturnType<typeof schemaGuard>["liveHead"];
+function readHead(row: Awaited<ReturnType<LiveHead>>): Head {
+  if (typeof row.tables !== "string") throw new Error("Missing D1 query snapshot");
   return { revision: row.revision, tables: JSON.parse(row.tables) as Head["tables"] };
 }
 function budgetError(error: unknown) {
@@ -24,8 +24,7 @@ type Observer = {
 
 export function liveQueries<S extends SchemaDefinition>(
   schema: S, compiler: SQLiteCompiler,
-  storage: Pick<SQLiteBatchExecutor, "execute"> & { batch: ReturnType<typeof schemaGuard>["checkedBatch"] },
-  getHead: () => Promise<SQLiteStatement>,
+  getHead: LiveHead,
   callLimit: number,
 ) {
   const observers = new Set<Observer>();
@@ -66,9 +65,7 @@ export function liveQueries<S extends SchemaDefinition>(
     schedule();
     try {
       consume();
-      const head = await getHead();
-      const [row] = await storage.execute(head.sql, head.parameters);
-      const current = readHead(row);
+      const current = readHead(await getHead());
       await Promise.all(due.map(observer => observers.has(observer) ? observer.poll(current) : undefined));
     } catch (error) {
       if (error instanceof DatabaseError && error.code === "schema_mismatch") finish(error);
@@ -96,10 +93,10 @@ export function liveQueries<S extends SchemaDefinition>(
         return executeRead(compiler, operation, async statement => {
           if (observed && !observers.has(observed)) throw reconnect();
           consume();
-          const [marker, rows] = await storage.batch([await getHead(), statement], consume);
-          revision = readHead(marker?.[0]);
-          if (!rows) throw new Error("Missing D1 query snapshot");
-          return rows;
+          const result = await getHead(statement, consume);
+          revision = readHead(result);
+          if (!result.rows) throw new Error("Missing D1 query snapshot");
+          return result.rows;
         });
       }) as ReadDatabase<S>;
       const data = await query(db);

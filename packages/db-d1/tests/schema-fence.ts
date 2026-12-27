@@ -25,7 +25,7 @@ export default {
     }
     const old = await d1({ schema: before, binding: env.DB, verify: "first-use" });
     await old.select("items");
-    const cold = await d1({ schema: before, binding: env.DB, verify: "first-use" });
+    const cold = await d1({ schema: before, binding: env.DB });
     if (path === "/watch") return liveResponse(request, {
       authorize: () => "public",
       query: () => old.live(q => q.select("items"), { pollIntervalMs: 20 }),
@@ -35,7 +35,11 @@ export default {
     const sql = d1.migration(after, before);
     await env.DB.batch(sql.trimEnd().split("\n").map(line => env.DB.prepare(line)));
     return Response.json({
+      open: await outcome(() => d1({ schema: before, binding: env.DB, verify: "open" })),
+      initialize: await outcome(() => d1.initialize({ schema: before, binding: env.DB })),
       coldRead: await outcome(() => cold.select("items")),
+      coldLive: await outcome(() => cold.live(q => q.select("items"))),
+      coldRevision: await outcome(() => cold.revision()),
       coldWrite: await outcome(() => cold.delete("items").where(true)),
       statement: await outcome(() => old.update("items", { title: "stale" }).where({ sku: "a" })),
       write: await outcome(() => old.batch([setTitle])),
