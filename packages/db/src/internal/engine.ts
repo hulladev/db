@@ -18,3 +18,6 @@ export { captureHostDatabase } from "../database-capture-host.ts";
 export { registerStorageExecution, registerStorageChanges, registerStorageFootprint } from "../storage-execution.ts";
 export type { StorageExecution, StorageChange } from "../storage-execution.ts";
 export { QueryOperation, MutationOperation, readonly as readonlyResult } from "../handles.ts";
+export { statementFunctions } from "../statement-functions.ts";
+export type { StatementCatalogue, StatementBindings } from "../statement-functions.ts";
+export type { RequestOperation } from "../database.ts";

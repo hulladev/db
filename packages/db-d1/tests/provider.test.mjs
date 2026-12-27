@@ -182,3 +182,19 @@ test("an in-flight Worker cannot read, write, or recover receipts through a reor
     assert.deepEqual((await db.prepare("SELECT request_id FROM _hulla_d1_receipts").all()).results, [{ request_id: "seed" }]);
   } finally { await stream.cancel(); }
 });
+
+test("named statements preserve direct D1 call counts and reject unsafe handlers before writing", async t => {
+  const { call } = await setupWorker(t, "tests/named.ts");
+  const json = async path => (await call(path)).json();
+  assert.deepEqual(await json("/init"), []);
+  const direct = await json("/direct");
+  const named = await json("/named");
+  assert.deepEqual(named, direct);
+  assert.deepEqual(named, {
+    calls: [1, 4, 2, 4, 5], created: "before", titles: ["before"], updated: [{ title: "after" }], removed: 1,
+  });
+  assert.deepEqual(await json("/invalid"), {
+    rejectedHandlers: ["asyncWrite", "twoWrites", "early", "foreign", "wrongSchema", "invalidOutput", "expectation", "chained", "bulk"],
+    unauthorized: true, invalidInput: true, batches: [], rows: [], revision: "6",
+  });
+});

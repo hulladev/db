@@ -23,6 +23,49 @@ const offers = await db.select("offers").where("price", "<", 2500n);
 
 Selections use the same query implementation as embedded SQLite, including its [query limitations](../../docs/sqlite.md).
 
+## Named queries and mutations
+
+Pass a static catalogue of direct-return declarations to `d1` or `d1.initialize`. The same declarations also work on SQLite and PostgreSQL. Pass a verified identity per Worker request. It defaults to `null` and is typed as `unknown`, so narrow it before building the owner filter. This example uses Zod as the application's Standard Schema validator.
+
+```ts
+import { defineSchema, defineTable, v } from "@hulla/db";
+import { d1 } from "@hulla/db-d1";
+import { z } from "zod";
+
+const schema = defineSchema({
+  entries: defineTable({ owner: v.string(), title: v.string(), version: v.int64().default(1) })
+    .index(["owner", "title"]),
+});
+const { query, mutation } = schema;
+function owner(identity: unknown) {
+  if (typeof identity !== "string" || !identity) throw new Error("Sign in required");
+  return identity;
+}
+const list = query(({ db, identity }) => db.select("entries", ["id", "title", "version"])
+  .where({ owner: owner(identity) }).orderBy("title").limit(50));
+
+const rename = mutation({
+  input: z.object({ id: z.uuid(), version: z.number().int().positive(), title: z.string().trim().min(1) }),
+  handler: ({ db, identity }, edit) => db.update("entries", row => ({
+    title: edit.title, version: row.version.add(1),
+  })).where({ id: edit.id, owner: owner(identity), version: edit.version })
+    .returning(["id", "version"]),
+});
+
+type Env = { DB: Parameters<typeof d1>[0]["binding"] };
+export async function entries(env: Env, verifiedUserId: string) {
+  const db = await d1({ schema, binding: env.DB, functions: { list, rename }, identity: verifiedUserId });
+  return db.functions;
+}
+```
+
+Await `operations.list()` or `operations.rename(edit)` on the returned object. A missed predicate returns an empty array. Calls run independently. D1 exposes request-scoped promises here. Use `db.live` separately for revision polling. A function registry grants no network access by itself. Keep handler code on the server and choose which operations to expose.
+
+- Return one builder synchronously from the provided `db`. Inputs may use asynchronous Standard Schema validation. The adapter checks the plan before sending it to the same executor used for direct statements.
+- TypeScript rejects async handlers and output validators in the D1 catalogue. Registration verifies schema ownership and rejects extensions, limits, replicas and output validators. Invalid runtime returns, multiple statement roots, premature execution and foreign builders fail before the handler's statement reaches storage.
+- The guarantee covers operations on the supplied handle. Keep external effects and captured database handles out of handlers. Project the returned columns in SQL. JavaScript code running after a successful D1 write cannot undo it.
+- Keep keyed upserts, grouped writes and request receipts on the native prepared batch path. Interactive transaction functions stay on SQLite or PostgreSQL.
+
 ## Use one statement across adapters
 
 Accept `ReadDatabase<typeof schema>` for reads and `StatementDatabase<typeof schema>` for single-statement writes. A trusted SQLite or PostgreSQL mutation handler can pass its scoped `ctx.db`. A Worker passes the handle opened for the current request. Derive the owner from verified identity and validate the user's changes before calling the operation.

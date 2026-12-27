@@ -1,3 +1,4 @@
+import type { DatabaseOperation } from "./database.ts";
 import { captureInput as copySubmitted } from "./function-input.ts";
 import { validateLimits, type InvocationLimits } from "./config.ts";
 import type { FunctionKind, FunctionSignature } from "./contracts.ts";
@@ -25,6 +26,16 @@ export interface FunctionDefinition<K extends FunctionKind, I, O, C> extends Fun
   readonly [definitionBrand]: true;
 }
 
+/** A synchronous builder return can run on a statement-only adapter. The
+ * adapter also verifies ownership and the returned plan at runtime. */
+export type StatementDefinition = FunctionDefinition<FunctionKind, unknown, unknown, unknown> & {
+  readonly $types?: { readonly statement: true };
+};
+type InferredDefinition<K extends FunctionKind, I, O, C> = FunctionDefinition<K, I, Awaited<O>, C> &
+  ([O] extends [DatabaseOperation<unknown>]
+    ? [Extract<O, Promise<unknown>>] extends [never] ? StatementDefinition : {}
+    : {});
+
 type Combine<A, B> = [A] extends [undefined] ? B : [B] extends [undefined] ? A : A & B;
 type Reserved = "db" | "identity" | "__proto__" | "prototype" | "constructor";
 type Collision<A, B> = Extract<keyof A, keyof B>;
@@ -49,12 +60,12 @@ export interface Declarer<K extends FunctionKind, C, I = undefined, P = undefine
   <B extends BoundTableShape & TableShape, S extends StandardSchema, O extends ReplicaRows<B> | PromiseLike<ReplicaRows<B>>>(options: ReplicaOptions<K, B> & {
     readonly input: S; readonly handler: (context: C, input: Combine<P, SchemaOutput<S>>) => O;
   } & DisjointInputs<P, SchemaOutput<S>>): FunctionDefinition<K, Combine<I, SchemaInput<S>>, Awaited<O>, C>;
-  <O>(handler: (context: C, input: P) => O): FunctionDefinition<K, I, Awaited<O>, C>;
-  <O>(options: { readonly limits?: InvocationLimits; readonly handler: (context: C, input: P) => O; readonly input?: undefined; readonly output?: undefined }): FunctionDefinition<K, I, Awaited<O>, C>;
+  <O>(handler: (context: C, input: P) => O): InferredDefinition<K, I, O, C>;
+  <O>(options: { readonly limits?: InvocationLimits; readonly handler: (context: C, input: P) => O; readonly input?: undefined; readonly output?: undefined }): InferredDefinition<K, I, O, C>;
   <S extends StandardSchema, O>(options: { readonly limits?: InvocationLimits;
     readonly input: S; readonly output?: undefined;
     readonly handler: (context: C, input: Combine<P, SchemaOutput<S>>) => O;
-  } & DisjointInputs<P, SchemaOutput<S>>): FunctionDefinition<K, Combine<I, SchemaInput<S>>, Awaited<O>, C>;
+  } & DisjointInputs<P, SchemaOutput<S>>): InferredDefinition<K, Combine<I, SchemaInput<S>>, O, C>;
   <S extends StandardSchema, O extends StandardSchema>(options: { readonly limits?: InvocationLimits;
     readonly input: S; readonly output: O;
     readonly handler: (context: C, input: Combine<P, SchemaOutput<S>>) => SchemaInput<O> | Promise<SchemaInput<O>>;

@@ -1,5 +1,5 @@
 import type { SchemaDefinition } from "@hulla/db";
-import { statementDatabase } from "@hulla/db/internal/engine";
+import { statementDatabase, type RequestOperation } from "@hulla/db/internal/engine";
 import type { SQLiteEngine, SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
 import type { schemaGuard } from "./schema-guard.ts";
 
@@ -21,7 +21,7 @@ export function statementsFor<S extends SchemaDefinition>(
       },
     ];
   }
-  const database = statementDatabase(schema, async (operation, validate) => {
+  const execute: RequestOperation = async (operation, validate) => {
     if (operation.method !== "insert" && operation.method !== "update" && operation.method !== "delete") {
       return engine.operation(operation);
     }
@@ -42,6 +42,6 @@ export function statementsFor<S extends SchemaDefinition>(
     if (!result) throw new Error("Missing D1 write result");
     const rows = result.map(row => engine.envelope(engine.decode(table, row, projection)));
     return operation.method === "insert" ? rows[0] : rows;
-  });
-  return { database, invalidate };
+  };
+  return { database: statementDatabase(schema, execute), execute, invalidate };
 }

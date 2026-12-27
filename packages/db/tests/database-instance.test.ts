@@ -7,6 +7,7 @@ import { sqlite } from '@hulla/db-sqlite';
 import { bunSQLiteDriver } from '@hulla/db-sqlite/bun';
 import { postgres } from '@hulla/db-postgres';
 import { schema } from './fixtures/local-schema.ts';
+import { exercise, tasks } from './fixtures/statement-contract.ts';
 import * as declarations from './fixtures/local-functions.ts';
 import { defineSchema, defineTable, v } from '../src/index.ts';
 import { createQueryObserver } from '../src/bindings.ts';
@@ -386,4 +387,17 @@ test('a live SQLite query observes another instance’s commit and excludes its 
     await reader.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+const statementUrl = process.env.HULLADB_STATEMENT_TEST_URL;
+test(`single-statement declarations work on ${statementUrl ? 'PostgreSQL' : 'SQLite'}`, async () => {
+  const db = statementUrl
+    ? postgres.initialize({ schema, url: statementUrl, namespace: 'statement_test_' + crypto.randomUUID().replaceAll('-', ''), functions: tasks })
+    : sqlite.initialize({ schema, filename: ':memory:', functions: tasks });
+  try {
+    await db.ready();
+    expect(await exercise(db.functions)).toEqual({
+      created: 'before', titles: ['before'], updated: [{ title: 'after' }], removed: 1,
+    });
+  } finally { await db.close(); }
 });

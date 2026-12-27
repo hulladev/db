@@ -1,3 +1,4 @@
+import { mapCatalogue } from "./function-catalogue.ts";
 import { openDatabase, sourceRuntime } from "@hulla/db/internal/connect";
 import { databaseConfiguration, type DatabaseConfiguration } from "./database-configuration.ts";
 import { replicaSources, functionDatabases, type DatabaseIdentity } from "./database-metadata.ts";
@@ -175,38 +176,23 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
   };
   const localScope = createRuntimeScope();
   localScope.configure(() => { assertOpen(); return runtime; });
-  const buildCatalogue = (module: unknown, prefix: string[] = [], seen = new Set<object>()): Record<string, unknown> => {
-    if (!module || typeof module !== "object" || Array.isArray(module)) throw new TypeError("The functions import must return a module catalogue");
-    if (seen.has(module)) throw new TypeError("Circular function catalogue");
-    const result: Record<string, unknown> = Object.create(null);
-    for (const [name, value] of Object.entries(module)) {
-      if (["__proto__", "prototype", "constructor"].includes(name) || name.includes('\0')) throw new TypeError("Invalid function export name");
-      const path = [...prefix, name];
-      if (isFunctionDefinition(value)) {
-        if (functionDatabases.get(value) !== identity) throw new TypeError(`Function belongs to a different schema: ${path.join(".")}`);
-        const key = localNames.get(value) ?? path.join('.');
-        if (definitions.has(key) && definitions.get(key) !== value) throw new TypeError(`Ambiguous function namespace: ${path.join('.')}`);
-        definitions.set(key, value);
-        localNames.set(value, key);
-        let callable = localBindings.get(value);
-        if (!callable) {
-          callable = value.kind === "query" ? queryBinding(localScope, key, value.hasInput) : mutationBinding(localScope, key, value.hasInput);
-          localBindings.set(value, callable);
-        }
-        result[name] = callable;
-      } else if (value && typeof value === "object" && namespaceObject(value)) {
-        const nested = buildCatalogue(value, path, new Set(seen).add(module));
-        if (Object.keys(nested).length) result[name] = nested;
-      }
-    }
-    return Object.freeze(result);
-  };
   const catalogueLoading = (async () => {
     // Validate the selected handlers before a driver acquires storage.
     if (typeof functions === "string") throw new TypeError("Function globs require the @hulla/db-cli/build integration, or managed-service generation");
     const selected = typeof functions === "function" ? await functions() : functions ?? {};
     assertOpen();
-    catalogue = buildCatalogue(selected);
+    catalogue = mapCatalogue(selected, identity, (value, path) => {
+      const key = localNames.get(value) ?? path.join('.');
+      if (definitions.has(key) && definitions.get(key) !== value) throw new TypeError(`Ambiguous function namespace: ${path.join('.')}`);
+      definitions.set(key, value);
+      localNames.set(value, key);
+      let callable = localBindings.get(value);
+      if (!callable) {
+        callable = value.kind === "query" ? queryBinding(localScope, key, value.hasInput) : mutationBinding(localScope, key, value.hasInput);
+        localBindings.set(value, callable);
+      }
+      return callable;
+    });
     return catalogue;
   })();
   async function openStorage(retrying = false) {

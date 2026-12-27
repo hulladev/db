@@ -94,6 +94,15 @@ Replica binding and conflict resolution stay at the device boundary. See the
 [SQLite guide](sqlite.md) for platform and replica setup and the
 [managed service guide](browser-service.md) for hosting.
 
+### Cloudflare Workers
+
+Open the D1 adapter once per request with the native binding. Pass a static
+catalogue and the request's verified identity for [named statements](../packages/db-d1/README.md#named-queries-and-mutations).
+The common contract is a synchronous handler returning one typed builder and an
+awaited result. The D1 binding executes a guarded statement or an explicit
+prepared batch. Choose an interactive adapter for a handler that needs to read,
+branch in JavaScript and write within one transaction.
+
 ## Declarations and application instances
 
 Import `defineSchema`, `defineTable` and validators from `@hulla/db`. Declarations

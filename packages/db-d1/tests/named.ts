@@ -1,0 +1,94 @@
+import { d1 } from "@hulla/db-d1";
+import { defineSchema, defineTable, v } from "@hulla/db";
+import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
+import { schema } from "../../db/tests/fixtures/local-schema.ts";
+import { invalidOutput } from "../../db/tests/fixtures/local-functions.ts";
+import { tasks, exercise } from "../../db/tests/fixtures/statement-contract.ts";
+
+const restricted = schema.mutation(({ db, identity }) => {
+  if (identity !== "editor") throw new Error("Forbidden");
+  return db.delete("tasks").where(true).affectedRows();
+});
+const functions = { tasks, restricted };
+const other = defineSchema({ tasks: defineTable({ title: v.string() }) });
+
+async function rejected(action: () => unknown) {
+  try { await action(); return false; }
+  catch { return true; }
+}
+
+export default {
+  async fetch(request: Request, env: { DB: D1Database }) {
+    const path = new URL(request.url).pathname;
+    const calls: number[] = [];
+    type Traced = {
+      statement: D1PreparedStatement;
+      bind(...args: unknown[]): Traced;
+      all(): Promise<{ results: unknown[] }>;
+    };
+    function wrap(statement: D1PreparedStatement): Traced {
+      return {
+        statement,
+        bind(...args: unknown[]): Traced { return wrap(statement.bind(...args)); },
+        all() { calls.push(1); return statement.all(); },
+      };
+    }
+    const binding = {
+      prepare(sql: string) { return wrap(env.DB.prepare(sql)); },
+      batch(items: Traced[]) {
+        calls.push(items.length);
+        return env.DB.batch(items.map(item => item.statement));
+      },
+    };
+    const options = { schema, binding, functions, identity: "editor" };
+    if (path === "/init") {
+      const db = await d1.initialize(options);
+      if (await db.functions.restricted() !== 0) throw new Error("Unexpected initial rows");
+      return Response.json(await db.functions.tasks.list());
+    }
+    const db = await d1(options);
+    if (path === "/invalid") {
+      const invalid = {
+        asyncWrite: schema.mutation(async ({ db }) => { await db.delete("tasks").where(true); }),
+        twoWrites: schema.mutation(({ db }) => {
+          db.insert("tasks", { title: "leaked" });
+          return db.delete("tasks").where(true);
+        }),
+        early: schema.mutation(({ db }) => {
+          db.delete("tasks").where(true).then(() => {});
+          return db.insert("tasks", { title: "leaked" });
+        }),
+        foreign: schema.mutation(() => db.delete("tasks").where(true)),
+        wrongSchema: other.query(({ db }) => db.select("tasks")),
+        invalidOutput,
+        expectation: schema.mutation(({ db }) => db.delete("tasks").where(true).expectRows(1)),
+        chained: schema.mutation.extend(() => ({}))(({ db }) => db.delete("tasks").where(true)),
+        bulk: schema.mutation(({ db }) => db.insert("tasks", [{ title: "leaked" }])),
+      };
+      const rejectedHandlers = [];
+      for (const [name, handler] of Object.entries(invalid)) {
+        const failed = await rejected(async () => {
+          // Model an untyped caller. Some declarations fail registration and others fail invocation.
+          const bad = await d1({ schema, binding, functions: { run: handler as typeof restricted } });
+          await bad.functions.run();
+        });
+        if (failed) rejectedHandlers.push(name);
+      }
+      const reader = await d1({ ...options, identity: "reader" });
+      return Response.json({
+        rejectedHandlers,
+        unauthorized: await rejected(() => reader.functions.restricted()),
+        invalidInput: await rejected(() => db.functions.tasks.create({ title: "" })),
+        batches: calls.filter(count => count > 1),
+        rows: await db.functions.tasks.list(),
+        revision: await db.revision(),
+      });
+    }
+    if (path === "/named") return Response.json({ calls, ...await exercise(db.functions.tasks) });
+    const created = await db.insert("tasks", { title: "before" });
+    const rows = await db.select("tasks");
+    const updated = await db.update("tasks", { title: "after" }).where({ title: "before" }).returning(["title"]);
+    const removed = await db.delete("tasks").where(true).affectedRows();
+    return Response.json({ calls, created: created.title, titles: rows.map(row => row.title), updated, removed });
+  },
+};

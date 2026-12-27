@@ -5,7 +5,7 @@ import { liveQueries } from "./live.ts";
 import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, StatementDatabase, SchemaDefinition } from "@hulla/db";
 import {
   DatabaseError, MutationOperation, parsePatch, prepareInsert,
-  type CompiledTable,
+  statementFunctions, type StatementCatalogue, type StatementBindings, type CompiledTable,
 } from "@hulla/db/internal/engine";
 import {
   SQLiteEngine, SQLiteLayout, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
@@ -45,8 +45,16 @@ export interface D1Write<K = unknown> {
   readonly [writeBrand]: true;
 }
 
-type Options<S extends SchemaDefinition, P extends Prepared> = { schema: S; binding: Binding<P>; liveCallLimit?: number };
-export interface D1DatabaseHandle<S extends SchemaDefinition> extends StatementDatabase<S> {
+type Options<S extends SchemaDefinition, P extends Prepared, F extends StatementCatalogue> = {
+  schema: S;
+  binding: Binding<P>;
+  liveCallLimit?: number;
+  functions?: F;
+  /** Trusted request identity. Defaults to null. */
+  identity?: unknown;
+};
+export interface D1DatabaseHandle<S extends SchemaDefinition, F extends StatementCatalogue = {}> extends StatementDatabase<S> {
+  readonly functions: StatementBindings<F>;
   live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options?: { pollIntervalMs?: number; maxDurationMs?: number }): QueryHandle<T>;
   readonly prepare: {
     insert<T extends Table<S>>(name: T, input: Insert<S, T>): D1Write<Id<S, T>>;
@@ -58,9 +66,15 @@ export interface D1DatabaseHandle<S extends SchemaDefinition> extends StatementD
   revision(): Promise<string>;
 }
 
-async function open<S extends SchemaDefinition, P extends Prepared>({ schema, binding, liveCallLimit = 32 }: Options<S, P>, initialize: boolean): Promise<D1DatabaseHandle<S>> {
+async function open<S extends SchemaDefinition, P extends Prepared, const F extends StatementCatalogue = {}>(
+  { schema, binding, liveCallLimit = 32, functions, identity = null }: Options<S, P, F>, initialize: boolean,
+): Promise<D1DatabaseHandle<S, F>> {
   authoritative(schema);
   if (!Number.isSafeInteger(liveCallLimit) || liveCallLimit < 1) throw new RangeError("liveCallLimit must be a positive integer");
+  // Validate registration before provisioning. No caller receives the bound
+  // functions until storage and the request-owned executor are ready.
+  const bound = functions === undefined ? Object.freeze({}) as StatementBindings<F>
+    : statementFunctions(schema, functions, identity, (op, validate) => statements.execute(op, validate));
   const storage = executor(binding);
   const layout = new SQLiteLayout(schema);
   const marker = "_hulla_d1_meta";
@@ -122,11 +136,13 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
     if (typeof row?.revision !== "string") throw schemaMismatch();
     return row.revision;
   }
-  const { database, invalidate } = statementsFor(schema, engine, guard);
+  const statements = statementsFor(schema, engine, guard);
+  const { database, invalidate } = statements;
   const watch = liveQueries(schema, { execute: storage.execute, batch: guard.checkedBatch }, { sql: `SELECT CAST(revision AS TEXT) AS revision,
     (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${markers}) AS tables FROM ${marker} WHERE id=1 AND ${guard.predicate}`, parameters: guard.parameters }, liveCallLimit);
   return {
     ...database,
+    functions: bound,
     live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
       return watch(query, options.pollIntervalMs ?? 2000, options.maxDurationMs ?? 300_000);
     },
@@ -200,8 +216,8 @@ async function open<S extends SchemaDefinition, P extends Prepared>({ schema, bi
 }
 
 export const d1 = Object.assign(
-  <S extends SchemaDefinition, P extends Prepared>(options: Options<S, P>) => open(options, false),
-  { migration, initialize: <S extends SchemaDefinition, P extends Prepared>(options: Options<S, P>) => open(options, true) },
+  <S extends SchemaDefinition, P extends Prepared, const F extends StatementCatalogue = {}>(options: Options<S, P, F>) => open(options, false),
+  { migration, initialize: <S extends SchemaDefinition, P extends Prepared, const F extends StatementCatalogue = {}>(options: Options<S, P, F>) => open(options, true) },
 );
 
 export { liveResponse } from "./response.ts";

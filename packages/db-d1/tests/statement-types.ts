@@ -1,6 +1,10 @@
 import type { StatementDatabase, WriteDatabase } from "@hulla/db";
 import type { D1DatabaseHandle } from "@hulla/db-d1";
 import type { before } from "./schema-fence.ts";
+import { d1 } from "@hulla/db-d1";
+import { defineSchema, defineTable, v } from "@hulla/db";
+import type { D1Database } from "@cloudflare/workers-types";
+import { standard } from "../../db/tests/fixtures/standard.ts";
 
 type Schema = typeof before;
 export function check(transaction: WriteDatabase<Schema>, worker: D1DatabaseHandle<Schema>) {
@@ -21,4 +25,28 @@ export function check(transaction: WriteDatabase<Schema>, worker: D1DatabaseHand
 export function requireTransaction(worker: D1DatabaseHandle<Schema>, run: (db: WriteDatabase<Schema>) => void) {
   // @ts-expect-error A D1 statement handle cannot execute interactive transaction helpers.
   run(worker);
+}
+
+export async function named(binding: D1Database) {
+  const schema = defineSchema({ notes: defineTable({ title: v.string() }) });
+  const list = schema.query(({ db }) => db.select("notes", ["title"]).limit(5));
+  const rename = schema.mutation({
+    input: standard<string, { title: string }>(value => ({ title: String(value) })),
+    handler: ({ db }, { title }) => db.update("notes", { title }).where(true).affectedRows(),
+  });
+  const db = await d1({ schema, binding, functions: { notes: { list, rename } } });
+  const count: number = await db.functions.notes.rename("updated");
+  const title: string | undefined = (await db.functions.notes.list())[0]?.title;
+  // @ts-expect-error Submit the input before transformation.
+  await db.functions.notes.rename({ title });
+  // @ts-expect-error Only projected columns are available.
+  (await db.functions.notes.list())[0]?.id;
+  // @ts-expect-error A no-input operation accepts no arguments.
+  db.functions.notes.list(count);
+  const interactive = schema.mutation(async ({ db }) => await db.delete("notes").where(true));
+  // @ts-expect-error JavaScript continuations require an interactive transaction.
+  await d1({ schema, binding, functions: { interactive } });
+  const checked = schema.mutation({ output: standard<number>(Number), handler: () => 1 });
+  // @ts-expect-error Output validation cannot roll back a completed statement.
+  await d1({ schema, binding, functions: { checked } });
 }

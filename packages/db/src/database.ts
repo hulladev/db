@@ -1,6 +1,6 @@
 import type { Page, PageOptions } from "./page.ts";
 import {
-  compileSchema, prepareInsert,
+  compileSchema, prepareInsert, type CompiledTable,
   type SchemaDefinition, type Row, type StorageRow, type StorageIdentity, type Insert, type Patch, type TableFields, type TableShape,
 } from "./schema.ts";
 import { tableBindings } from "./database-metadata.ts";
@@ -11,7 +11,7 @@ import { predicateParser, type Expressions, type Predicate, type Field, type Fie
 import { DatabaseError } from "./error.ts";
 import { writeCompiler, rowExpectation, type RowExpectation, type ConflictSelector, type ConflictPolicy, type ConflictTargets, type UpdateInput } from "./write-expression.ts";
 export type { RowExpectation, ConflictSelector, ConflictPolicy, ConflictTargets, UpdateInput, WriteReferences, WriteReference, WriteValue, WritePatch } from "./write-expression.ts";
-import { insertion, selection, write } from "./database-builder.ts";
+import { insertion, selection, write, type StatementScope } from "./database-builder.ts";
 import { parseProjection, type Projection, type Projected, type ValidProjection } from "./projection.ts";
 import { aggregatePlan, type Aggregates, type AggregateSelection, type AggregateResult, type GroupedQuery, type GroupKey } from "./aggregate.ts";
 export type { Aggregates, AggregateValue, AggregateResult, GroupedQuery, GroupedAggregate } from "./aggregate.ts";
@@ -109,7 +109,7 @@ export interface MutationContext<S extends SchemaDefinition, I = unknown> {
   readonly identity: I;
 }
 
-type RequestOperation = (operation: Record<string, unknown>, validate?: (result: unknown) => void) => Promise<unknown>;
+export type RequestOperation = (operation: Record<string, unknown>, validate?: (result: unknown) => void) => Promise<unknown>;
 
 /** Private transaction transport. Applications receive typed databases, never this channel. */
 export function transactionDatabase<S extends SchemaDefinition>(schema: S, writable: boolean, request: RequestOperation) {
@@ -120,10 +120,23 @@ export function statementDatabase<S extends SchemaDefinition>(schema: S, request
   return createDatabase(schema, "statement", request) as StatementDatabase<S>;
 }
 
-function createDatabase<S extends SchemaDefinition>(
-  schema: S, writable: boolean | "statement", request: RequestOperation,
+// Only immutable schema metadata is shared. Each invocation gets its own
+// operation scope, request transport and authorization context.
+const tableIndexes = new WeakMap<readonly CompiledTable[], ReadonlyMap<string, CompiledTable>>();
+function tableIndex(schema: SchemaDefinition) {
+  const compiled = compileSchema(schema);
+  let index = tableIndexes.get(compiled);
+  if (!index) {
+    index = new Map(compiled.map(table => [table.name, table]));
+    tableIndexes.set(compiled, index);
+  }
+  return index;
+}
+
+export function createDatabase<S extends SchemaDefinition>(
+  schema: S, writable: boolean | "statement", request: RequestOperation, scope?: StatementScope,
 ): ReadDatabase<S> | WriteDatabase<S> {
-  const tables = new Map(compileSchema(schema).map(table => [table.name, table]));
+  const tables = tableIndex(schema);
   function table(name: string) {
     const value = tables.get(name);
     if (!value) throw new TypeError(`Unknown table ${name}`);
@@ -167,6 +180,7 @@ function createDatabase<S extends SchemaDefinition>(
   }
   const read: ReadDatabase<S> = {
     select(input: TableInput<S, Tables<S>>, inputProjection?: unknown) {
+      if (scope) scope.roots++;
       const binding = typeof input === "object" ? tableBindings.get(input) : undefined;
       if (binding && binding.database.schema !== schema) throw new TypeError("Table belongs to a different database schema");
       const name = binding?.name ?? tableName(input);
@@ -214,7 +228,7 @@ function createDatabase<S extends SchemaDefinition>(
           method: "aggregate", table: name, filters, groupBy: plan.groupBy,
           aggregates: plan.aggregates, having, order, limit,
         }));
-      }) as never;
+      }, scope) as never;
     },
   };
   if (!writable) return Object.freeze(read);
@@ -226,6 +240,7 @@ function createDatabase<S extends SchemaDefinition>(
   return Object.freeze({
     ...read,
     insert(tableInput: TableInput<S, Tables<S>>, input: Insert<S, Tables<S>> | readonly Insert<S, Tables<S>>[]) {
+      if (scope) scope.roots++;
       const name = resolveTable(tableInput) as Tables<S>;
       table(name);
       const bulk = Array.isArray(input);
@@ -240,21 +255,23 @@ function createDatabase<S extends SchemaDefinition>(
         if (bulk && !values.length && !check) return [];
         const result = await request({ method: "insert", table: name, values: bulk ? values : values[0], ...(selected ? { projection: selected } : {}), ...(conflict ? { conflict } : {}) }, check);
         return bulk ? rows(name, result, selected) : result === null && conflict?.action.kind === "skip" ? null : stored(name, result, selected);
-      });
+      }, scope);
     },
     update(input: Tables<S> | TableReference<S, Tables<S>>, patch: unknown) {
+      if (scope) scope.roots++;
       const name = resolveTable(input);
       const values = writeCompiler(table(name)).update(patch);
       return write(args => filter(name, args), input => projection(name, input), expectation, async (filters, selected, check) => rows(name,
         await request({ method: "update", table: name, filters, values, ...(selected ? { projection: selected } : {}) }, check), selected),
-        (filters, check) => affectedRows({ method: "update", table: name, filters, values }, check));
+        (filters, check) => affectedRows({ method: "update", table: name, filters, values }, check), scope);
     },
     delete(input: Tables<S> | TableReference<S, Tables<S>>) {
+      if (scope) scope.roots++;
       const name = resolveTable(input);
       table(name);
       return write(args => filter(name, args), input => projection(name, input), expectation, async (filters, selected, check) => rows(name,
         await request({ method: "delete", table: name, filters, ...(selected ? { projection: selected } : {}) }, check), selected),
-        (filters, check) => affectedRows({ method: "delete", table: name, filters }, check));
+        (filters, check) => affectedRows({ method: "delete", table: name, filters }, check), scope);
     },
   }) as unknown as WriteDatabase<S>;
 
