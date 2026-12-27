@@ -3,7 +3,7 @@ import { defineSchema, defineTable, v } from "@hulla/db";
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import { schema } from "../../db/tests/fixtures/local-schema.ts";
 import { invalidOutput } from "../../db/tests/fixtures/local-functions.ts";
-import { tasks, exercise, stock, inventory, exerciseStock } from "../../db/tests/fixtures/statement-contract.ts";
+import { tasks, exercise, stock, inventory, exerciseStock, batches } from "../../db/tests/fixtures/statement-contract.ts";
 
 const restricted = schema.mutation(({ db, identity }) => {
   if (identity !== "editor") throw new Error("Forbidden");
@@ -40,6 +40,22 @@ export default {
         return env.DB.batch(items.map(item => item.statement));
       },
     };
+    if (path === "/ordered") {
+      const inventoryDb = await d1.initialize({ schema: inventory, binding, functions: batches });
+      calls.length = 0;
+      const received = await inventoryDb.functions.receive();
+      const mixedCalls = calls.splice(0);
+      const before = await inventoryDb.revision();
+      const failed = await rejected(() => inventoryDb.functions.duplicate());
+      const missed = await inventoryDb.batch(q => [
+        q.update("stock", { tag: null }).where({ version: 1 }).affectedRows(),
+        q.delete("stock").where({ sku: "b" }).returning(["sku"]),
+      ]);
+      const unchanged = before === await inventoryDb.revision();
+      calls.length = 0;
+      const inspected = await inventoryDb.functions.inspect();
+      return Response.json({ received, mixedCalls, failed, unchanged, missed, inspected, calls });
+    }
     if (path === "/stock") {
       const inventoryDb = await d1.initialize({ schema: inventory, binding, functions: stock });
       return Response.json(await exerciseStock(inventoryDb.functions));
@@ -67,15 +83,19 @@ export default {
     }
     const db = await d1(options);
     if (path === "/batch") {
-      const foreign = await rejected(() => db.readBatch(q => [q.select("tasks"), db.select("tasks")]));
-      const unsupported = await rejected(() => db.readBatch(q => [
-        q.select("tasks"), q.select("tasks").where("title", "like", "%"),
+      const foreign = await rejected(() => db.batch(q => [q.select("tasks"), db.select("tasks")]));
+      const duplicate = await rejected(() => db.batch(q => {
+        const insert = q.insert("tasks", { title: "twice" });
+        return [insert, insert];
+      }));
+      const unsupported = await rejected(() => db.batch(q => [
+        q.insert("tasks", { title: "never" }), q.select("tasks").where("title", "like", "%"),
       ]));
-      const results = await db.readBatch(q => {
+      const results = await db.batch(q => {
         const tasks = q.select("tasks");
         return [tasks.limit(5), tasks.aggregate(a => ({ total: a.count() })), tasks.where({ title: "missing" }).unique()];
       });
-      return Response.json({ calls, foreign, unsupported, results });
+      return Response.json({ calls, foreign, duplicate, unsupported, results });
     }
     if (path === "/invalid") {
       const invalid = {

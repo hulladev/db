@@ -38,7 +38,7 @@ export default {
       open: await outcome(() => d1({ schema: before, binding: env.DB, verify: "open" })),
       initialize: await outcome(() => d1.initialize({ schema: before, binding: env.DB })),
       coldRead: await outcome(() => cold.select("items")),
-      readBatch: await outcome(() => old.readBatch(q => [q.select("items"), q.select("items").unique()])),
+      readBatch: await outcome(() => old.batch(q => [q.select("items"), q.select("items").unique()])),
       coldLive: await outcome(() => cold.live(q => q.select("items"))),
       coldRevision: await outcome(() => cold.revision()),
       coldWrite: await outcome(() => cold.delete("items").where(true)),

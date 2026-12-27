@@ -1,4 +1,4 @@
-import { isWrite, type StorageOperation } from "@hulla/db/internal/engine";
+import { executeInOrder, isWrite, writesData, type StorageRequest, type StorageOperation } from "@hulla/db/internal/engine";
 import { failStorageStartup, registerClientStorage, registerStorageExecution, registerStorageChanges, registerStorageFootprint, transactionDatabase, type WriteDatabase, type StorageExecution, type StorageChange } from "@hulla/db/internal/engine";
 import type { ReadDatabase, SchemaDefinition } from "@hulla/db";
 import type { SQLiteDriver } from "./driver.ts";
@@ -85,7 +85,7 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
       let failure: unknown;
       let statements: Promise<unknown> = Promise.resolve();
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const request = (operation: StorageOperation, validate?: (result: unknown) => void) => {
+      const request = (request: StorageRequest, validate?: (result: unknown) => void) => {
         if (!live) return Promise.reject(sqliteFailure("transaction_closed", "Transaction handle is no longer active"));
         if (pending >= 64) {
           failed = true; failure = sqliteFailure("capacity", "Too many queued SQLite operations");
@@ -94,11 +94,15 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
         pending++;
         const result = statements.then(async () => {
           if (!live) throw sqliteFailure("transaction_closed", "Transaction handle is no longer active");
-          if (guard(operation)) replicaEpoch ??= storage.epoch;
-          const result = await engine.operation(operation);
+          const result = await executeInOrder(request, async operation => {
+            if (!live) throw sqliteFailure("transaction_closed", "Transaction handle is no longer active");
+            if (guard(operation)) replicaEpoch ??= storage.epoch;
+            const value = await engine.operation(operation);
+            if (isWrite(operation)) engine.markWritten(writes, operation.table, operation.method === "delete");
+            else reads.add(operation.table);
+            return value;
+          });
           validate?.(result);
-          if (isWrite(operation)) engine.markWritten(writes, operation.table, operation.method === "delete");
-          else reads.add(operation.table);
           return result;
         }).catch(error => { failed = true; failure = error; throw error; }).finally(() => { pending--; });
         statements = result;
@@ -129,6 +133,21 @@ export async function openSQLiteDatabase<S extends SchemaDefinition>(schema: S, 
     }, access);
   }
   const execute: StorageExecution = async (operation, validate, committed) => {
+    if (operation.method === "batch") {
+      const writes = new Set<string>();
+      const result = await enqueue(async () => {
+        const epoch = storage.epoch;
+        const replica = operation.operations.map(guard).some(Boolean);
+        const values = await executeInOrder(operation, async item => {
+          if (isWrite(item)) engine.markWritten(writes, item.table, item.method === "delete");
+          return engine.operation(item);
+        });
+        if (replica && epoch !== storage.epoch) throw sqliteFailure("context_changed", "Replica scope changed");
+        return values;
+      }, writesData(operation) ? "write" : "read");
+      if (writes.size) committed?.(writes);
+      return result;
+    }
     const write = isWrite(operation);
     // A standalone SELECT owns its SQLite snapshot. A plain single insert is
     // fully checked before SQL. Keep a rollback boundary for multi-step writes

@@ -88,7 +88,7 @@ export function liveQueries<S extends SchemaDefinition>(
       let revision: Head | undefined;
       let target: string | undefined;
       const db = transactionDatabase(schema, false, operation => {
-        if (isWrite(operation) || target !== undefined) throw new TypeError("A live query must select one result set");
+        if (operation.method === "batch" || isWrite(operation) || target !== undefined) throw new TypeError("A live query must select one result set");
         target = compiler.physical(compiler.table(operation.table));
         return executeRead(compiler, operation, async statement => {
           if (observed && !observers.has(observed)) throw reconnect();

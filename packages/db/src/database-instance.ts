@@ -1,5 +1,5 @@
 import { assertStatement, executeStatement } from "./statement-functions.ts";
-import { isWrite } from "./storage-operation.ts";
+import { writesData } from "./storage-operation.ts";
 import { mapCatalogue } from "./function-catalogue.ts";
 import { openDatabase, sourceRuntime } from "@hulla/db/internal/connect";
 import { databaseConfiguration, type DatabaseConfiguration } from "./database-configuration.ts";
@@ -123,14 +123,27 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
         return executeStatement(schema, definition, operation.input, null, (plan, validate) => {
           assertOpen();
           options.signal?.throwIfAborted();
-          const reads = new Set([plan.table]);
+          const reads = new Set(plan.method === "batch" ? plan.operations.map(op => op.table) : [plan.table]);
           footprint = { reads, writes: new Set<string>() };
-          return executeStorageOperation(local!, plan, validate, writes => { footprint = { reads, writes }; });
+          const result = executeStorageOperation(local!, plan, validate, writes => { footprint = { reads, writes }; });
+          if (!writesData(plan)) return result;
+          // Standalone SQL committed before JS decoding. Even a failed unique()
+          // in a later batch item must refresh observers of the earlier writes.
+          return result.then(value => {
+            changed(footprint?.writes.size ? footprint.writes : undefined);
+            return value;
+          });
         });
       }
       if (definition.kind === "query" && local!.readTransaction) return local!.readTransaction(run);
       return local!.transaction(tx => {
-        if (definition.kind === "query") return run(Object.freeze({ select: tx.select.bind(tx) }));
+        if (definition.kind === "query") {
+          const reader: ReadDatabase<S> = {
+            select: tx.select.bind(tx),
+            batch: build => tx.batch(inner => build(Object.freeze({ select: inner.select.bind(inner) }))),
+          };
+          return run(Object.freeze(reader));
+        }
         return run(tx);
       });
     };
@@ -140,7 +153,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     let result: unknown;
     try { result = await execution; } finally { managed.delete(execution); }
     assertOpen();
-    if (definition.kind === "mutation") changed(footprint?.writes.size ? footprint.writes : undefined);
+    if (definition.kind === "mutation" && configuration.execution !== "statement") changed(footprint?.writes.size ? footprint.writes : undefined);
     observed?.(footprint?.reads.size ? footprint.reads : undefined);
     return result;
   }
@@ -261,7 +274,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     const db = await getLocal();
     let tables: ReadonlySet<string> | undefined;
     const value = await executeStorageOperation(db, operation, validate, affected => { tables = affected; });
-    if (isWrite(operation)) changed(tables);
+    if (writesData(operation)) changed(tables);
     return value;
   });
   result = {

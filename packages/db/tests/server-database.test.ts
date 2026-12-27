@@ -12,12 +12,16 @@ test("broken commit acknowledgements preserve uncertainty and never replay callb
   const previous = process.env.HULLADB_ENGINE;
   try {
     for (const output of ["not json", JSON.stringify({ type: "unexpected" }), "x".repeat(16 * 1024 * 1024 + 65537)]) {
-      await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';\nfor await (const line of createInterface({ input: process.stdin })) { const frame=JSON.parse(line); if (frame.type === 'protocol') { console.log(line); continue; } if(frame.type==='init') console.log('{"type":"ready"}'); else if(frame.type==='begin') console.log('{"type":"begun"}'); else if(frame.type==='commit'||frame.type==='execute') process.stdout.write(${JSON.stringify(output)}+'\\n'); }\n`);
+      await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';\nfor await (const line of createInterface({ input: process.stdin })) { const frame=JSON.parse(line); if (frame.type === 'protocol') { console.log(line); continue; } if(frame.type==='init') console.log('{"type":"ready"}'); else if(frame.type==='begin') console.log('{"type":"begun"}'); else if(frame.operation?.method==='batch') console.log('{"type":"executed","result":[]}'); else if(frame.type==='commit'||frame.type==='execute') process.stdout.write(${JSON.stringify(output)}+'\\n'); }\n`);
       await chmod(engine, 0o700);
       process.env.HULLADB_ENGINE = engine;
       const db = createDatabase(defineSchema({ tasks: defineTable({ title: v.string() }) }), { url: "postgresql://unused/unused" }, { executionMs: 30000 });
       let attempts = 0;
       try {
+        if (output === "not json") {
+          await expect(Promise.resolve(db.batch(q => [q.insert("tasks", { title: "unknown" })])))
+            .rejects.toMatchObject({ code: "commit_outcome_unknown" });
+        }
         await expect(db.transaction(() => { attempts++; return "finished"; }, { retries: 3 })).rejects.toMatchObject({ code: "commit_outcome_unknown" });
         expect(attempts).toBe(1);
         await expect(Promise.resolve(db.insert("tasks", { title: "unknown" }))).rejects.toMatchObject({ code: "commit_outcome_unknown" });
@@ -196,7 +200,7 @@ for await (const line of createInterface({input:process.stdin})) {
     process.env.HULLADB_ENGINE = engine;
     const schema = defineSchema({ tasks: defineTable({ title: v.string() }) });
     await expect(migrateDatabase(schema, { url: "postgresql://unused/unused" })).rejects.toMatchObject({ code: "engine_protocol" });
-    expect(await Bun.file(frames).json()).toEqual({ type: "protocol", version: 1 });
+    expect(await Bun.file(frames).json()).toEqual({ type: "protocol", version: 2 });
   } finally {
     if (previous === undefined) delete process.env.HULLADB_ENGINE; else process.env.HULLADB_ENGINE = previous;
     await rm(directory, { recursive: true, force: true });

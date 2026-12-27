@@ -1,10 +1,10 @@
-import { isWrite, type StorageOperation } from "@hulla/db/internal/engine";
+import { writesData, type StorageRequest } from "@hulla/db/internal/engine";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { resolveNativeExecutable } from "./native.ts";
 import { defineConfig, resolveLimits, type InvocationLimits, type ResolvedLimits, type DatabaseConnection } from "@hulla/db/config";
 import { transactionDatabase, schemaDescriptor, registerStorageExecution, type StorageExecution } from "@hulla/db/internal/engine";
-import type { WriteDatabase } from "@hulla/db";
+import type { ReadDatabase, WriteDatabase } from "@hulla/db";
 import { DatabaseError } from "@hulla/db";
 import type { SchemaDefinition } from "@hulla/db/schema";
 export { resolvePostgresConnection } from "./local-connection.ts";
@@ -96,7 +96,7 @@ class Bridge {
   }
   async initialize(options: Record<string, unknown>) {
     // Older engines must never see a migration request, even on version skew.
-    const version = 1;
+    const version = 2;
     const hello = await this.command({ type: "protocol", version }, "protocol");
     if (hello.version !== version) {
       this.destroy();
@@ -131,7 +131,14 @@ class Bridge {
       if (response.rolledBack !== true) this.destroy();
       throw error;
     }
-    if (response.type !== expected || (expected === "executed" && !Object.hasOwn(response, "result"))) { const error = this.protocolFailure("Unexpected database engine response"); this.destroy(); throw error; }
+    const operation = frame.operation as StorageRequest | undefined;
+    const invalidBatch = operation?.method === "batch"
+      && (!Array.isArray(response.result) || response.result.length !== operation.operations.length);
+    if (response.type !== expected || (expected === "executed" && !Object.hasOwn(response, "result")) || invalidBatch) {
+      const error = this.protocolFailure("Unexpected database engine response");
+      this.destroy();
+      throw error;
+    }
     this.#committing = false;
     if (expected === "begun") this.inTransaction = true;
     if (expected === "committed" || expected === "rolled_back") this.inTransaction = false;
@@ -222,7 +229,7 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
     else await retire(session);
     releasePermit();
   }
-  async function execute<T>(writable: boolean, handler: (tx: WriteDatabase<S>, request: (operation: StorageOperation, validate?: (result: unknown) => void) => Promise<unknown>) => T | PromiseLike<T>, scoped: boolean): Promise<T> {
+  async function execute<T>(writable: boolean, handler: (tx: WriteDatabase<S>, request: (operation: StorageRequest, validate?: (result: unknown) => void) => Promise<unknown>) => T | PromiseLike<T>, scoped: boolean): Promise<T> {
     assertRoot();
     const { session, deadline } = await acquire(writable);
     let active = true, pending = 0, sequence = 0;
@@ -230,7 +237,7 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
     let tail: Promise<unknown> = Promise.resolve();
     let statementError: unknown;
     let statementFailed = false;
-    const request = (operation: StorageOperation, validate?: (result: unknown) => void): Promise<unknown> => {
+    const request = (operation: StorageRequest, validate?: (result: unknown) => void): Promise<unknown> => {
       if (!active || closed) return Promise.reject(failure("transaction_closed", "Transaction handle is no longer active"));
       if (scoped && transactionScope.getStore() !== token) return Promise.reject(failure("transaction_scope", "Use the transaction handle only inside its callback"));
       if (pending >= maxWaiting) {
@@ -286,11 +293,11 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
   const request: StorageExecution = async (operation, validate) => {
     // JavaScript pre-commit checks require the interactive protocol. All other
     // standalone operations can finish in one exchange with the native bridge.
-    if (validate) return execute(isWrite(operation), (_tx, request) => request(operation, validate), false);
+    if (validate) return execute(writesData(operation), (_tx, request) => request(operation, validate), false);
     assertRoot();
     const { session, deadline } = await acquire();
     try {
-      const mode = isWrite(operation) ? "write" : "read";
+      const mode = writesData(operation) ? "write" : "read";
       const response = await session.command({ type: "execute", mode, operation }, "executed");
       return response.result;
     } finally { clearTimeout(deadline); await release(session); }
@@ -298,6 +305,9 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
   const root = transactionDatabase(schema, true, request) as WriteDatabase<S>;
   const database = Object.freeze({
     ...root,
+    readTransaction<T>(handler: (tx: ReadDatabase<S>) => T | PromiseLike<T>) {
+      return execute(false, handler, true);
+    },
     async transaction<T>(handler: (tx: WriteDatabase<S>) => T | PromiseLike<T>, options: TransactionOptions = {}): Promise<T> {
       assertRoot();
       if (typeof handler !== "function" || typeof options !== "object" || options === null

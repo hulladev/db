@@ -32,3 +32,17 @@ export type StorageOperation = ReadOperation | WriteOperation;
 export function isWrite(operation: StorageOperation): operation is WriteOperation {
   return operation.method === "insert" || operation.method === "update" || operation.method === "delete";
 }
+
+export type StorageRequest = StorageOperation | { method: "batch"; operations: readonly StorageOperation[] };
+
+export function writesData(request: StorageRequest): boolean {
+  return request.method === "batch" ? request.operations.some(isWrite) : isWrite(request);
+}
+
+/** Execute inside an existing transaction on drivers with a single operation API. */
+export async function executeInOrder(request: StorageRequest, run: (operation: StorageOperation) => Promise<unknown>) {
+  if (request.method !== "batch") return run(request);
+  const results: unknown[] = [];
+  for (const operation of request.operations) results.push(await run(operation));
+  return results;
+}

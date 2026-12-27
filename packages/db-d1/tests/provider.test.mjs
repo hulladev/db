@@ -191,7 +191,7 @@ test("named statements preserve direct D1 call counts and reject unsafe handlers
   assert.deepEqual(await json("/cold-live"), { calls: [2], rows: [] });
   assert.deepEqual(await json("/cold-revision"), { calls: [1], revision: "0" });
   assert.deepEqual(await json("/batch"), {
-    calls: [4], foreign: true, unsupported: true, results: [[], { total: 0 }, null],
+    calls: [4], foreign: true, duplicate: true, unsupported: true, results: [[], { total: 0 }, null],
   });
   const direct = await json("/direct");
   const named = await json("/named");
@@ -210,5 +210,16 @@ test("D1 matches the shared nullable selection and stale write contract", async 
   assert.deepEqual(await (await call("/stock")).json(), {
     changed: 1, stale: 0, missing: { sku: "b" },
     available: [{ sku: "a", version: 2 }, { sku: "b", version: 1 }, { sku: "c", version: 1 }],
+  });
+});
+
+test("named D1 batches use one call and preserve revisions on rollback and misses", async t => {
+  const { call } = await setupWorker(t, "tests/named.ts");
+  const { mixedCalls, ...result } = await (await call("/ordered")).json();
+  assert.equal(mixedCalls.length, 1);
+  assert.deepEqual(result, {
+    received: [{ sku: "a" }, 1, [{ tag: "sold" }], { version: 2 }, 0],
+    failed: true, unchanged: true, missed: [0, []],
+    inspected: [[{ sku: "a", tag: "sold" }], { total: 1 }], calls: [3],
   });
 });

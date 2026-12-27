@@ -2,13 +2,13 @@ import { schemaGuard } from "./schema-guard.ts";
 import { authoritative, initialStatements, migration } from "./migration.ts";
 import { statementsFor } from "./statements.ts";
 import { liveQueries } from "./live.ts";
-import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, StatementDatabase, SchemaDefinition } from "@hulla/db";
+import type { BatchItems, BatchResult, BatchStatements, DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, StatementDatabase, SchemaDefinition } from "@hulla/db";
 import {
   DatabaseError, MutationOperation, parsePatch, prepareInsert, type Predicate,
-  readBatch, type StatementOperation, statementFunctions, type StatementCatalogue, type StatementBindings, type CompiledTable,
+  statementFunctions, type StatementCatalogue, type StatementBindings, type CompiledTable,
 } from "@hulla/db/internal/engine";
 import {
-  prepareRead, SQLiteCompiler, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
+  SQLiteCompiler, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
 } from "@hulla/db-sqlite/internal/statements";
 
 /** Structural subset shared by Cloudflare's D1Database and D1DatabaseSession. */
@@ -57,10 +57,8 @@ type Options<S extends SchemaDefinition, P extends Prepared, F extends Statement
 };
 export interface D1DatabaseHandle<S extends SchemaDefinition, F extends StatementCatalogue = {}> extends StatementDatabase<S> {
   readonly functions: StatementBindings<F>;
-  live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options?: { pollIntervalMs?: number; maxDurationMs?: number }): QueryHandle<T>;
-  readBatch<const T extends readonly [StatementOperation, ...StatementOperation[]]>(
-    build: (db: ReadDatabase<S>) => T,
-  ): Promise<{ [I in keyof T]: Awaited<T[I]> }>;
+  live<T>(query: (db: Pick<ReadDatabase<S>, "select">) => DatabaseOperation<T>, options?: { pollIntervalMs?: number; maxDurationMs?: number }): QueryHandle<T>;
+  batch<const T extends BatchItems>(build: (db: BatchStatements<S>) => T): DatabaseOperation<BatchResult<T>>;
   readonly prepare: {
     insert<T extends Table<S>>(name: T, input: Insert<S, T>): D1Write<Id<S, T>>;
     upsert<T extends Table<S>>(name: T, input: Insert<S, T>): D1Write<Id<S, T>>;
@@ -126,18 +124,60 @@ async function open<S extends SchemaDefinition, P extends Prepared, const F exte
   const { revision } = guard;
   const statements = statementsFor(schema, compiler, guard);
   const { database, invalidate } = statements;
+  function batch<const T extends BatchItems>(build: (db: BatchStatements<S>) => T): DatabaseOperation<BatchResult<T>>;
+  function batch(writes: readonly D1Write[], options?: { requestId?: string }): MutationHandle<void>;
+  function batch(writes: readonly D1Write[] | ((db: BatchStatements<S>) => BatchItems), options?: { requestId?: string }): DatabaseOperation<unknown> | MutationHandle<void> {
+    if (typeof writes === "function") {
+      if (options !== undefined) throw new TypeError("Only prepared D1 writes accept a requestId");
+      return database.batch(writes);
+    }
+    return new MutationOperation<void>(async () => {
+      const affected = new Set<string>();
+      const payload: unknown[] = [];
+      const statements = writes.map(command => {
+        const prepared = commands.get(command);
+        if (!prepared) throw new TypeError("D1 write belongs to another database handle");
+        compiler.markWritten(affected, prepared.table.name, prepared.method === "delete");
+        if (options?.requestId !== undefined) {
+          const values: [string, SQLiteValue][] = [];
+          for (const [i, field] of prepared.fields.entries()) {
+            if (field !== undefined) values.push([field, prepared.statement.parameters![i]!]);
+          }
+          values.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+          payload.push([prepared.method, prepared.table.name, values]);
+        }
+        return prepared.statement;
+      });
+      const invalidations = statements.length ? invalidate(affected) : [];
+      const requestId = options?.requestId;
+      if (requestId === undefined) {
+        if (statements.length) await guard.write([...statements, ...invalidations]);
+        else await revision();
+        return;
+      }
+      if (typeof requestId !== "string" || !requestId.length || requestId.length > 512) throw new RangeError("Invalid D1 requestId");
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
+      const digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+      try {
+        await guard.write([
+          { sql: "INSERT INTO _hulla_d1_receipts (request_id, digest, created_at) VALUES (?, ?, unixepoch())", parameters: [requestId, digest] },
+          ...statements,
+          ...invalidations,
+        ]);
+      } catch (error) {
+        if (error instanceof DatabaseError && error.code === "schema_mismatch") throw error;
+        const [receipt] = await guard.read({ sql: "SELECT digest FROM _hulla_d1_receipts WHERE request_id = ?", parameters: [requestId] });
+        if (!receipt) throw error;
+        if (receipt.digest !== digest) throw new DatabaseError({ code: "request_conflict", message: "D1 requestId was already used for a different batch" });
+      }
+    });
+  }
+
   let watch: ReturnType<typeof liveQueries<S>> | undefined;
   return {
     ...database,
     functions: bound,
-    readBatch(build) {
-      return readBatch(schema, build, async operations => {
-        const plans = operations.map(operation => prepareRead(compiler, operation));
-        const rows = await guard.readBatch(plans.map(plan => plan.statement));
-        return plans.map((plan, index) => plan.decode(rows[index]!));
-      });
-    },
-    live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
+    live<T>(query: (db: Pick<ReadDatabase<S>, "select">) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
       watch ??= liveQueries(schema, compiler, guard.liveHead, liveCallLimit);
       return watch(query, options.pollIntervalMs ?? 2000, options.maxDurationMs ?? 300_000);
     },
@@ -159,48 +199,7 @@ async function open<S extends SchemaDefinition, P extends Prepared, const F exte
         return write(table, key, statement, "delete", [table.primaryKey]);
       },
     },
-    batch(writes: readonly D1Write[], options?: { requestId?: string }): MutationHandle<void> {
-      return new MutationOperation<void>(async () => {
-        const affected = new Set<string>();
-        const payload: unknown[] = [];
-        const statements = writes.map(command => {
-          const prepared = commands.get(command);
-          if (!prepared) throw new TypeError("D1 write belongs to another database handle");
-          compiler.markWritten(affected, prepared.table.name, prepared.method === "delete");
-          if (options?.requestId !== undefined) {
-            const values: [string, SQLiteValue][] = [];
-            for (const [i, field] of prepared.fields.entries()) {
-              if (field !== undefined) values.push([field, prepared.statement.parameters![i]!]);
-            }
-            values.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-            payload.push([prepared.method, prepared.table.name, values]);
-          }
-          return prepared.statement;
-        });
-        const invalidations = statements.length ? invalidate(affected) : [];
-        const requestId = options?.requestId;
-        if (requestId === undefined) {
-          if (statements.length) await guard.write([...statements, ...invalidations]);
-          else await revision();
-          return;
-        }
-        if (typeof requestId !== "string" || !requestId.length || requestId.length > 512) throw new RangeError("Invalid D1 requestId");
-        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
-        const digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
-        try {
-          await guard.write([
-            { sql: "INSERT INTO _hulla_d1_receipts (request_id, digest, created_at) VALUES (?, ?, unixepoch())", parameters: [requestId, digest] },
-            ...statements,
-            ...invalidations,
-          ]);
-        } catch (error) {
-          if (error instanceof DatabaseError && error.code === "schema_mismatch") throw error;
-          const [receipt] = await guard.read({ sql: "SELECT digest FROM _hulla_d1_receipts WHERE request_id = ?", parameters: [requestId] });
-          if (!receipt) throw error;
-          if (receipt.digest !== digest) throw new DatabaseError({ code: "request_conflict", message: "D1 requestId was already used for a different batch" });
-        }
-      });
-    },
+    batch,
     /** Durable invalidation cursor for writes committed through this provider. */
     revision,
   };

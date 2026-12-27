@@ -75,12 +75,28 @@ export async function capabilities(binding: D1Database) {
   // @ts-expect-error Grouped aggregates require PostgreSQL.
   await d1({ schema, binding, functions: { grouped } });
   const db = await d1({ schema, binding });
-  const [rows, count] = await db.readBatch(q => [
+  const [rows, count] = await db.batch(q => [
     q.select("notes", ["title"]), q.select("notes").aggregate(a => ({ total: a.count() })),
   ]);
   // @ts-expect-error The tuple preserves projections.
   rows[0]?.id;
   // @ts-expect-error PostgreSQL-only plans cannot be batched.
-  await db.readBatch(q => [q.select("notes").paginate({ limit: 3 })]);
+  await db.batch(q => [q.select("notes").paginate({ limit: 3 })]);
   return [rows[0]?.title, count.total] satisfies [string | undefined, number];
+}
+
+export function batchCapabilities(db: D1DatabaseHandle<Schema>) {
+  // @ts-expect-error Async callbacks cannot inspect intermediate results.
+  db.batch(async q => [q.select("items")]);
+  // @ts-expect-error Nested batches have no independent transaction boundary.
+  db.batch(q => [q.batch(() => [])]);
+  // @ts-expect-error An interactive rollback check cannot be batched.
+  db.batch(q => [q.delete("items").where(true).expectRows(1)]);
+  // @ts-expect-error A write must supply a predicate.
+  db.batch(q => [q.delete("items")]);
+  // @ts-expect-error Callback batches cannot replay returned rows from a D1 receipt.
+  db.batch(q => [q.select("items")], { requestId: "retry" });
+  const schema = defineSchema({ notes: defineTable({ title: v.string() }) });
+  // @ts-expect-error Queries only expose read builders inside batches.
+  schema.query(({ db }) => db.batch(q => [q.delete("notes").where(true)]));
 }

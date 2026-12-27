@@ -1,7 +1,7 @@
-import type { StorageOperation } from "./storage-operation.ts";
+import type { StorageRequest } from "./storage-operation.ts";
 /** Adapter-only transport. Application contexts expose typed operations, never this capability. */
 export type StorageExecution = (
-  operation: StorageOperation, validate?: (result: unknown) => void,
+  operation: StorageRequest, validate?: (result: unknown) => void,
   committed?: (tables: ReadonlySet<string>) => void,
 ) => Promise<unknown>;
 export type StorageFootprint = { readonly reads: ReadonlySet<string>; readonly writes: ReadonlySet<string> };
@@ -23,7 +23,7 @@ export function inheritStorageExecution(from: object, to: object): void {
   const subscribe = changes.get(from);
   if (subscribe) changes.set(to, subscribe);
 }
-export function executeStorageOperation(database: object, operation: StorageOperation, validate?: (result: unknown) => void, committed?: (tables: ReadonlySet<string>) => void): Promise<unknown> {
+export function executeStorageOperation(database: object, operation: StorageRequest, validate?: (result: unknown) => void, committed?: (tables: ReadonlySet<string>) => void): Promise<unknown> {
   const execute = executions.get(database);
   if (!execute) throw new TypeError('This storage adapter has no instance execution capability');
   return execute(operation, validate, committed);

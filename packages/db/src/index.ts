@@ -24,7 +24,7 @@ export { defineSchema, defineTable, v, sql, createTables } from "./schema.ts";
 export type { SchemaDefinition, DefinedSchema, TableDefinition, TableOptions, Row, Insert, Patch, Id, FieldCodec, JsonValue } from "./schema.ts";
 export type { ConnectedDatabase, ConnectedDefinition, DatabaseEngine } from "./engine.ts";
 export type { PendingMutation, ReplicaConnection } from "./device-connection.ts";
-export type { ReadDatabase, StatementDatabase, WriteDatabase, QueryContext, MutationContext } from "./database.ts";
+export type { BatchItems, BatchResult, BatchStatements, ReadDatabase, StatementDatabase, WriteDatabase, QueryContext, MutationContext } from "./database.ts";
 export type { DatabaseOperation, SelectQuery, WriteQuery, PendingWrite, InsertQuery, RowExpectation, ConflictSelector, ConflictPolicy, ConflictTargets, UpdateInput, WriteReferences, WriteReference, WriteValue, WritePatch } from "./database.ts";
 export type { Projection, Projected } from "./projection.ts";
 export type { Aggregates, AggregateValue, AggregateResult, GroupedQuery, GroupedAggregate } from "./aggregate.ts";

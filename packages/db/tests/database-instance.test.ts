@@ -7,7 +7,7 @@ import { sqlite } from '@hulla/db-sqlite';
 import { bunSQLiteDriver } from '@hulla/db-sqlite/bun';
 import { postgres } from '@hulla/db-postgres';
 import { schema } from './fixtures/local-schema.ts';
-import { exercise, tasks, exerciseStock, inventory, stock } from './fixtures/statement-contract.ts';
+import { exercise, tasks, exerciseStock, inventory, stock, batches } from './fixtures/statement-contract.ts';
 import * as declarations from './fixtures/local-functions.ts';
 import { defineSchema, defineTable, v } from '../src/index.ts';
 import { createQueryObserver } from '../src/bindings.ts';
@@ -393,14 +393,20 @@ test('statement mode rejects interactive handlers before a write and keeps obser
   const interactive = schema.mutation(async ({ db }) => {
     await db.insert('tasks', { title: 'must never commit' });
   });
+  const nonUnique = schema.mutation(({ db }) => db.batch(q => [
+    q.insert('tasks', { title: 'second' }),
+    q.select('tasks').unique(),
+  ]));
   const db = sqlite.initialize({
-    schema, filename: ':memory:', functions: { ...tasks, interactive },
+    schema, filename: ':memory:', functions: { ...tasks, interactive, nonUnique },
     // @ts-expect-error Async handlers cannot use statement mode. Exercise untyped callers too.
     execution: 'statement',
   });
   const observed = Promise.withResolvers<string>();
+  const refreshed = Promise.withResolvers<void>();
   const stop = db.functions.list.subscribe(state => {
     if (state.status === 'success' && state.data[0]) observed.resolve(state.data[0].title);
+    if (state.status === 'success' && state.data.some(row => row.title === 'second')) refreshed.resolve();
   });
   try {
     await expect(Promise.resolve(db.functions.interactive())).rejects.toThrow('Return one statement');
@@ -409,6 +415,9 @@ test('statement mode rejects interactive handlers before a write and keeps obser
     expect(await observed.promise).toBe('committed');
     await expect(Promise.resolve(db.insert('tasks', { title: 'rollback' }).expectRows(0))).rejects.toThrow();
     expect((await db.functions.list()).map(row => row.title)).toEqual(['committed']);
+    // The SQL committed before unique() decoded its result. Observers still need the insert.
+    await expect(Promise.resolve(db.functions.nonUnique())).rejects.toMatchObject({ code: 'not_unique' });
+    await refreshed.promise;
   } finally { stop(); await db.close(); }
 });
 
@@ -437,3 +446,25 @@ test('single-statement declarations preserve nullable predicates, ordering and s
     });
   } finally { await db.close(); }
 });
+
+for (const execution of ["statement", "transaction"] as const) {
+  test(`ordered batches preserve projections and roll back every write in ${execution} mode`, async () => {
+    const options = { schema: inventory, functions: batches, execution };
+    const db = statementUrl
+      ? postgres.initialize({ ...options, url: statementUrl, namespace: 'batches_' + crypto.randomUUID().replaceAll('-', '') })
+      : sqlite.initialize({ ...options, filename: ':memory:' });
+    try {
+      expect(await db.functions.receive()).toEqual([{ sku: "a" }, 1, [{ tag: "sold" }], { version: 2 }, 0]);
+      await expect(Promise.resolve(db.functions.duplicate())).rejects.toThrow();
+      expect(await db.functions.inspect()).toEqual([[{ sku: "a", tag: "sold" }], { total: 1 }]);
+      const remove = db.batch(q => [q.delete("stock").where(true).affectedRows(), q.select("stock")]);
+      expect(await remove).toEqual([1, []]);
+      expect(await remove).toEqual([1, []]);
+      await expect(db.transaction(async tx => {
+        await tx.batch(q => [q.insert("stock", { sku: "c", version: 1, tag: null })]);
+        throw new Error("cancel");
+      })).rejects.toThrow("cancel");
+      expect(await db.select("stock")).toEqual([]);
+    } finally { await db.close(); }
+  });
+}

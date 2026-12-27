@@ -56,3 +56,22 @@ export async function exerciseStock(api: {
   const stale = await api.claim();
   return { changed, stale, available: await api.available(), missing: await api.missing() };
 }
+
+export const batches = {
+  receive: inventory.mutation(({ db }) => db.batch(q => [
+    q.insert("stock", { sku: "a", version: 1, tag: null }).returning(["sku"]),
+    q.update("stock", { version: 2 }).where({ sku: "a", version: 1 }).affectedRows(),
+    q.update("stock", { tag: "sold" }).where({ version: 2 }).returning(["tag"]),
+    q.select("stock", ["version"]).where({ sku: "a" }).unique(),
+    q.delete("stock").where({ sku: "a", version: 1 }).affectedRows(),
+  ])),
+  inspect: inventory.query(({ db }) => db.batch(q => [
+    q.select("stock", ["sku", "tag"]).orderBy("sku"),
+    q.select("stock").aggregate(a => ({ total: a.count() })),
+  ])),
+  duplicate: inventory.mutation(({ db }) => db.batch(q => [
+    q.delete("stock").where(true).affectedRows(),
+    q.insert("stock", { sku: "b", version: 1, tag: null }),
+    q.insert("stock", { sku: "b", version: 2, tag: null }),
+  ])),
+};

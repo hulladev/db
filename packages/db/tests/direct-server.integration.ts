@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { defineSchema, defineTable, sql, v, type TableReference } from "../src/schema.ts";
 import type { Database } from "../../db-postgres/src/server.ts";
+import { createDatabase } from "../../db-postgres/src/server-database.ts";
 import type { WriteDatabase } from "../src/database.ts";
 import { runCommand } from "./integration-runtime.ts";
 
@@ -42,6 +43,16 @@ export default defineSchema({ Folders: folders, links, bookmarks, events, metric
   const generated = await import(pathToFileURL(resolve(root, "db/_generated/server.ts")).href);
   const { tasks } = await import(pathToFileURL(resolve(root, "db/_generated/tables.ts")).href) as { tasks: TableReference<typeof schema, "tasks"> };
   const database = db = generated.db as Database<typeof schema>;
+  // One command must still pay for every operation and the full encoded tuple.
+  for (const limits of [{ operations: 1 }, { outputBytes: 16 }]) {
+    const limited = createDatabase(schema, { url, namespace }, limits);
+    try {
+      await assert.rejects(Promise.resolve(limited.batch(q => [
+        q.insert("tasks", { title: "over budget" }), q.select("tasks"),
+      ])), { code: "execution_limit" });
+      assert.deepEqual(await database.select("tasks"), []);
+    } finally { await limited.close(); }
+  }
   const folder = await database.insert('Folders', { slug: 'example' });
   const link = await database.insert('links', { folder: folder.slug, label: 'Guide', low: 10, high: 20 });
   const bookmark = await database.insert('bookmarks', { folder: folder.slug, label: 'Saved' });

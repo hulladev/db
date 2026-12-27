@@ -1,6 +1,6 @@
 //! Private local stdio transport. Never listens on a network interface.
 use crate::managed::{
-    Context, Error, ManagedStore,
+    Context, Error, ManagedStore, ReadDb, WriteDb,
     typescript::{InvocationLimits, execute_direct_operation, schema_from_descriptor},
 };
 use serde::Deserialize;
@@ -11,7 +11,7 @@ use tokio::{
     sync::Mutex,
 };
 use uuid::Uuid;
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 const MAX_FRAME: u64 = 66 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -167,6 +167,55 @@ fn failure(error: &Error, id: Option<u64>) -> Value {
     ) || matches!(error, Error::Database(error) if error.as_db_error().is_some());
     json!({"type":"error", "id":id, "error":{"code":code,"message":message}, "rolledBack":rolled_back})
 }
+// One bridge request may contain several statements. Charge the same cumulative
+// transaction budgets as interactive calls and reject nested requests.
+async fn execute_request(
+    request: Value,
+    read: ReadDb<'_>,
+    write: Option<&WriteDb<'_, ()>>,
+    remaining: &mut usize,
+    limits: InvocationLimits,
+    started: tokio::time::Instant,
+) -> Result<Value, Error> {
+    if request["method"] != "batch" {
+        *remaining = remaining.checked_sub(1).ok_or(Error::TransactionDeadline)?;
+        return execute_direct_operation(request, read, write).await;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Batch {
+        #[serde(rename = "method")]
+        _method: String,
+        operations: Vec<Value>,
+    }
+    let batch: Batch =
+        serde_json::from_value(request).map_err(|_| Error::InvalidInput("invalid batch".into()))?;
+    if batch.operations.is_empty() {
+        return Err(Error::InvalidInput("empty batch".into()));
+    }
+    *remaining = remaining
+        .checked_sub(batch.operations.len())
+        .ok_or(Error::TransactionDeadline)?;
+    let deadline = started + Duration::from_millis(limits.execution_ms);
+    let mut results = Vec::with_capacity(batch.operations.len());
+    let mut bytes = 2;
+    for operation in batch.operations {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::TransactionDeadline);
+        }
+        let result = execute_direct_operation(operation, read, write).await?;
+        bytes += serde_json::to_vec(&result)
+            .map_err(|_| Error::FunctionExecution)?
+            .len()
+            + usize::from(!results.is_empty());
+        if bytes > limits.output_bytes || tokio::time::Instant::now() >= deadline {
+            return Err(Error::TransactionDeadline);
+        }
+        results.push(result);
+    }
+    Ok(Value::Array(results))
+}
+
 async fn run() -> Result<(), Error> {
     let io = Arc::new(Mutex::new(Io {
         input: BufReader::new(tokio::io::stdin()),
@@ -281,16 +330,16 @@ async fn run() -> Result<(), Error> {
                     let mut io = callback_io.lock().await;
                     read.transaction_limits(limits.execution_ms).await?;
                     read.set_read_limits(limits.read_rows,limits.read_bytes)?;
+                    let started = tokio::time::Instant::now();
+                    let mut remaining = limits.operations;
                     if let Some(operation) = statement {
                         // Check the response budget while rollback is still possible.
                         // Publish the prepared frame only after commit succeeds.
-                        let result = execute_direct_operation(operation, read, write.as_ref()).await?;
+                        let result = execute_request(operation, read, write.as_ref(), &mut remaining, limits, started).await?;
                         let bytes = io.encode(json!({"type":"executed","result":result}))?;
                         return Ok((Reply::Statement(bytes), true));
                     }
                     io.send(json!({"type":"begun"})).await?;
-                    let started = tokio::time::Instant::now();
-                    let mut operations = 0usize;
                     loop {
                         io.operation = None;
                         let command =
@@ -307,11 +356,9 @@ async fn run() -> Result<(), Error> {
                             };
                         match command {
                             Some(Command::Operation { id, operation }) => {
-                                operations += 1;
-                                if operations > limits.operations { return Err(Error::TransactionDeadline); }
                                 io.operation = Some(id);
                                 let result =
-                                    execute_direct_operation(operation, read, write.as_ref())
+                                    execute_request(operation, read, write.as_ref(), &mut remaining, limits, started)
                                         .await?;
                                 io.send(json!({"type":"operation_result","id":id,"result":result}))
                                     .await?;
@@ -319,7 +366,7 @@ async fn run() -> Result<(), Error> {
                             Some(Command::Commit) => {
                                 if development {
                                     let (read_rows,read_bytes) = read.read_usage()?;
-                                    for (name,used,maximum) in [("executionMs",started.elapsed().as_millis() as usize,limits.execution_ms as usize),("operations",operations,limits.operations),("readRows",read_rows,limits.read_rows),("readBytes",read_bytes,limits.read_bytes)] {
+                                    for (name,used,maximum) in [("executionMs",started.elapsed().as_millis() as usize,limits.execution_ms as usize),("operations",limits.operations - remaining,limits.operations),("readRows",read_rows,limits.read_rows),("readBytes",read_bytes,limits.read_bytes)] {
                                         if used.saturating_mul(5) >= maximum.saturating_mul(4) { eprintln!("[hulla/db] direct transaction: {name} {used}/{maximum}"); }
                                     }
                                 }
