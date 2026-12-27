@@ -94,6 +94,16 @@ class Bridge {
       this.#killTimer.unref();
     }
   }
+  async initialize(options: Record<string, unknown>) {
+    // Older engines must never see a migration request, even on version skew.
+    const version = 1;
+    const hello = await this.command({ type: "protocol", version }, "protocol");
+    if (hello.version !== version) {
+      this.destroy();
+      throw failure("engine_protocol", "Install a matching @hulla/db-postgres native runtime");
+    }
+    return this.command({ type: "init", ...options }, "ready");
+  }
   async command(frame: Record<string, unknown>, expected: string): Promise<Record<string, unknown>> {
     if (this.dead) throw failure("engine_disconnected", "Database engine is closed");
     if (this.#pending) throw failure("engine_protocol", "Concurrent engine command");
@@ -105,6 +115,10 @@ class Bridge {
       this.#pending = { resolve, reject, timer };
       this.child.stdin.write(encoded);
     });
+    if (expected === "protocol" && response.type !== expected) {
+      this.destroy();
+      throw failure("engine_protocol", "Incompatible @hulla/db-postgres native runtime");
+    }
     if (response.type === "error") {
       if (this.#committing && response.rolledBack !== true) {
         const error = this.protocolFailure(""); this.destroy(); throw error;
@@ -188,7 +202,7 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
       if (closed) throw failure("database_closed", "Database is closed");
       session = new Bridge(limits); sessions.add(session);
       try {
-        await session.command({ type: "init", url: config.url, namespace: config.namespace ?? "hulla", schema: descriptor, limits, development: process.env.NODE_ENV !== "production" }, "ready");
+        await session.initialize({ url: config.url, namespace: config.namespace ?? "hulla", schema: descriptor, limits, development: process.env.NODE_ENV !== "production" });
         return await lease(session, writable);
       } catch (error) { await retire(session); throw error; }
     } catch (error) { releasePermit(); throw error; }
@@ -320,7 +334,7 @@ export async function initializeDatabase(schema: SchemaDefinition, connection: D
   const config = defineConfig({ database: { server: connection } }).database.server;
   const session = new Bridge();
   try {
-    await session.command({ type: "init", url: config.url, namespace: config.namespace ?? "hulla", schema: schemaDescriptor(schema), initialize: true }, "ready");
+    await session.initialize({ url: config.url, namespace: config.namespace ?? "hulla", schema: schemaDescriptor(schema), initialize: true });
   } finally { session.destroy(); await session.exited; }
 }
 
@@ -335,7 +349,7 @@ export async function migrateDatabase(schema: SchemaDefinition, connection: Data
   const config = defineConfig({ database: { server: connection } }).database.server;
   const session = new Bridge(resolveLimits({ executionMs: 60_000 }));
   try {
-    const response = await session.command({ type: "init", url: config.url, namespace: config.namespace ?? "hulla", schema: schemaDescriptor(schema), migration: !options.check }, "ready");
+    const response = await session.initialize({ url: config.url, namespace: config.namespace ?? "hulla", schema: schemaDescriptor(schema), migration: !options.check });
     const plan = response.migration as MigrationPlan | undefined;
     if (!plan || typeof plan.source !== "string" || !Array.isArray(plan.changes)) throw failure("engine_protocol", "Invalid database migration response");
     return plan;

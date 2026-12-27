@@ -11,10 +11,14 @@ use tokio::{
     sync::Mutex,
 };
 use uuid::Uuid;
+const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME: u64 = 66 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    Protocol {
+        version: u32,
+    },
     Init {
         url: String,
         namespace: String,
@@ -171,6 +175,19 @@ async fn run() -> Result<(), Error> {
         expired: false,
         frame_bytes: MAX_FRAME as usize,
     }));
+    // Negotiate before accepting credentials or a potentially mutating init.
+    if !matches!(
+        io.lock().await.receive().await?,
+        Some(Command::Protocol {
+            version: PROTOCOL_VERSION
+        })
+    ) {
+        return Err(Error::InvalidInput("incompatible database protocol".into()));
+    }
+    io.lock()
+        .await
+        .send(json!({"type":"protocol","version":PROTOCOL_VERSION}))
+        .await?;
     let Some(Command::Init {
         url,
         namespace,

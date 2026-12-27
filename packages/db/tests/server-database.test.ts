@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { createDatabase } from "../../db-postgres/src/server-database.ts";
+import { createDatabase, migrateDatabase } from "../../db-postgres/src/server-database.ts";
 import { defineSchema, defineTable, v } from "../src/schema.ts";
 
 test("broken commit acknowledgements preserve uncertainty and never replay callbacks", async () => {
@@ -12,7 +12,7 @@ test("broken commit acknowledgements preserve uncertainty and never replay callb
   const previous = process.env.HULLADB_ENGINE;
   try {
     for (const output of ["not json", JSON.stringify({ type: "unexpected" }), "x".repeat(16 * 1024 * 1024 + 65537)]) {
-      await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';\nfor await (const line of createInterface({ input: process.stdin })) { const frame=JSON.parse(line); if(frame.type==='init') console.log('{"type":"ready"}'); else if(frame.type==='begin') console.log('{"type":"begun"}'); else if(frame.type==='commit'||frame.type==='execute') process.stdout.write(${JSON.stringify(output)}+'\\n'); }\n`);
+      await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';\nfor await (const line of createInterface({ input: process.stdin })) { const frame=JSON.parse(line); if (frame.type === 'protocol') { console.log(line); continue; } if(frame.type==='init') console.log('{"type":"ready"}'); else if(frame.type==='begin') console.log('{"type":"begun"}'); else if(frame.type==='commit'||frame.type==='execute') process.stdout.write(${JSON.stringify(output)}+'\\n'); }\n`);
       await chmod(engine, 0o700);
       process.env.HULLADB_ENGINE = engine;
       const db = createDatabase(defineSchema({ tasks: defineTable({ title: v.string() }) }), { url: "postgresql://unused/unused" }, { executionMs: 30000 });
@@ -36,7 +36,7 @@ test("idle drain retires unused engines while a concurrent callback keeps its le
   let release!: () => void;
   const barrier = new Promise<void>(resolve => { release = resolve; });
   try {
-    await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';\nimport { appendFileSync } from 'node:fs';\nprocess.on('SIGTERM',()=>{appendFileSync(${JSON.stringify(log)},'closed\\n');process.exit(0)});\nfor await (const line of createInterface({input:process.stdin})) {const frame=JSON.parse(line);const type=({init:'ready',begin:'begun',commit:'committed',rollback:'rolled_back'})[frame.type]; console.log(JSON.stringify({type}));}\n`);
+    await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';\nimport { appendFileSync } from 'node:fs';\nprocess.on('SIGTERM',()=>{appendFileSync(${JSON.stringify(log)},'closed\\n');process.exit(0)});\nfor await (const line of createInterface({input:process.stdin})) {const frame=JSON.parse(line); if (frame.type === 'protocol') { console.log(line); continue; }const type=({init:'ready',begin:'begun',commit:'committed',rollback:'rolled_back'})[frame.type]; console.log(JSON.stringify({type}));}\n`);
     await chmod(engine, 0o700);
     process.env.HULLADB_ENGINE = engine;
     const db = createDatabase(defineSchema({ tasks: defineTable({ title: v.string() }) }), { url: "postgresql://unused/unused" }, { executionMs: 30000 });
@@ -71,7 +71,7 @@ import { createInterface } from 'node:readline';
 import { appendFileSync } from 'node:fs';
 let begins = 0;
 for await (const line of createInterface({ input: process.stdin })) {
-  const frame = JSON.parse(line);
+  const frame = JSON.parse(line); if (frame.type === 'protocol') { console.log(line); continue; }
   if (frame.type === 'begin') {
     appendFileSync(${JSON.stringify(log)}, process.pid + '\\n');
     if (++begins === 3) process.exit(0);
@@ -106,7 +106,7 @@ test("a Node host exits after its idle engine drains without explicit close", as
   const directory = await mkdtemp(resolve(tmpdir(), "hulla-host-exit-"));
   const engine = resolve(directory, "engine"), host = resolve(directory, "host.mjs");
   try {
-    await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';\nfor await (const line of createInterface({input:process.stdin})) {const frame=JSON.parse(line); console.log(JSON.stringify({type:({init:'ready',begin:'begun',commit:'committed'})[frame.type]}));}\n`);
+    await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';\nfor await (const line of createInterface({input:process.stdin})) {const frame=JSON.parse(line); if (frame.type === 'protocol') { console.log(line); continue; } console.log(JSON.stringify({type:({init:'ready',begin:'begun',commit:'committed'})[frame.type]}));}\n`);
     await chmod(engine, 0o700);
     await writeFile(host, `import {createDatabase} from ${JSON.stringify(new URL("../../db-postgres/src/server-database.ts", import.meta.url).href)};
 import {defineSchema,defineTable,v} from ${JSON.stringify(new URL("../src/schema.ts", import.meta.url).href)};
@@ -135,7 +135,7 @@ test("Node and Bun bound bridge admission and release blocked callbacks on close
   try {
     await writeFile(engine, `#!${process.execPath}\nimport { createInterface } from 'node:readline';
 process.on('SIGTERM',()=>{});
-for await (const line of createInterface({input:process.stdin})) {const frame=JSON.parse(line); console.log(JSON.stringify({type:({init:'ready',begin:'begun',commit:'committed',rollback:'rolled_back'})[frame.type]}));}
+for await (const line of createInterface({input:process.stdin})) {const frame=JSON.parse(line); if (frame.type === 'protocol') { console.log(line); continue; } console.log(JSON.stringify({type:({init:'ready',begin:'begun',commit:'committed',rollback:'rolled_back'})[frame.type]}));}
 `);
     await chmod(engine, 0o700);
     await writeFile(host, `import assert from 'node:assert/strict';
@@ -177,3 +177,28 @@ try {
     }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }, 22_000);
+
+test("an incompatible bridge never receives credentials or a migration", async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "hulla-version-"));
+  const engine = resolve(directory, "engine");
+  const frames = resolve(directory, "frames");
+  const previous = process.env.HULLADB_ENGINE;
+  try {
+    await writeFile(engine, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+for await (const line of createInterface({input:process.stdin})) {
+  appendFileSync(${JSON.stringify(frames)}, line);
+  console.log(JSON.stringify({type:"protocol",version:0}));
+}
+`);
+    await chmod(engine, 0o700);
+    process.env.HULLADB_ENGINE = engine;
+    const schema = defineSchema({ tasks: defineTable({ title: v.string() }) });
+    await expect(migrateDatabase(schema, { url: "postgresql://unused/unused" })).rejects.toMatchObject({ code: "engine_protocol" });
+    expect(await Bun.file(frames).json()).toEqual({ type: "protocol", version: 1 });
+  } finally {
+    if (previous === undefined) delete process.env.HULLADB_ENGINE; else process.env.HULLADB_ENGINE = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});

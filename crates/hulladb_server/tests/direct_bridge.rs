@@ -33,6 +33,8 @@ impl Bridge {
             input,
             output,
         };
+        let hello = json!({"type":"protocol","version":1});
+        assert_eq!(bridge.call(hello.clone()).await, hello);
         let response = bridge.call(json!({"type":"init","url":url(),"namespace":namespace,"schema":descriptor(),"initialize":initialize})).await;
         assert_eq!(response["type"], "ready", "{response}");
         bridge
