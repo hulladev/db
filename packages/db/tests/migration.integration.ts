@@ -9,11 +9,11 @@ import { defineSchema, defineTable, v } from "../src/schema.ts";
 const url = process.env.HULLADB_TEST_URL, namespace = process.env.HULLADB_TEST_NAMESPACE;
 if (!url || !namespace || !process.env.HULLADB_ENGINE) throw new Error("Run through the native schema_migration integration target");
 const connection = { url, namespace };
-const original = defineSchema({ tasks: defineTable({ title: v.string() }) });
+const original = defineSchema({ tasks: defineTable({ title: v.string(), score: v.int64({ mode: "bigint" }) }) });
 const upgraded = defineSchema({
   tasks: defineTable({
     priority: v.int64({ mode: "bigint" }).default(9223372036854775807n),
-    title: v.string(), note: v.string().nullable(),
+    title: v.string(), score: v.int64(), note: v.string().nullable(),
     settings: v.json().default({ quote: "'\\; --", values: [1, true] }),
     done: v.boolean().default(false),
   }),
@@ -27,7 +27,7 @@ const runtime = process.env.HULLADB_TEST_RUNTIME ?? process.execPath;
 const schemaImport = new URL("../src/schema.ts", import.meta.url).href;
 const configImport = new URL("../src/config.ts", import.meta.url).href;
 await Bun.write(config, `import {defineConfig} from ${JSON.stringify(configImport)}; export default defineConfig({schema:'./schema.ts',database:{server:${JSON.stringify(connection)}}});`);
-await Bun.write(schemaFile, `import {defineSchema,defineTable,v} from ${JSON.stringify(schemaImport)}; export default defineSchema({tasks:defineTable({priority:v.int64({mode:'bigint'}).default(9223372036854775807n),title:v.string(),note:v.string().nullable(),settings:v.json().default({quote:"'\\\\; --",values:[1,true]}),done:v.boolean().default(false)}),audit:defineTable({message:v.string()})});`);
+await Bun.write(schemaFile, `import {defineSchema,defineTable,v} from ${JSON.stringify(schemaImport)}; export default defineSchema({tasks:defineTable({priority:v.int64({mode:'bigint'}).default(9223372036854775807n),title:v.string(),score:v.int64(),note:v.string().nullable(),settings:v.json().default({quote:"'\\\\; --",values:[1,true]}),done:v.boolean().default(false)}),audit:defineTable({message:v.string()})});`);
 async function cli(...args: string[]) {
   const child = Bun.spawn([runtime, "--conditions=hulladb-source", fileURLToPath(new URL("../../db-cli/src/cli.ts", import.meta.url)), "migrate", config, ...args], { env: { ...process.env, NODE_ENV: "production" }, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -35,7 +35,7 @@ async function cli(...args: string[]) {
 }
 try {
   await initializeDatabase(original, connection);
-  const saved = await before.insert("tasks", { title: "Preserve this row" });
+  const saved = await before.insert("tasks", { title: "Preserve this row", score: 9007199254740991n });
   const inspected = await cli("--check");
   assert.equal(inspected.code, 0, inspected.stderr);
   assert.match(inspected.stdout, /Add field/);
@@ -49,6 +49,8 @@ try {
   const row = await after.select("tasks").where({ id: saved.id }).unique();
   assert.ok(row);
   assert.equal(row.title, saved.title);
+  assert.equal(row.score, Number.MAX_SAFE_INTEGER);
+  await assert.rejects(Promise.resolve(after.update("tasks", row => ({ score: row.score.add(1) })).where(true).affectedRows()), { code: "invalid_input" });
   assert.equal(row.priority, 9223372036854775807n);
   assert.equal(row.note, null); assert.equal(row.done, false);
   assert.deepEqual(JSON.parse(JSON.stringify(row.settings)), { quote: "'\\; --", values: [1, true] });

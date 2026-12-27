@@ -17,6 +17,7 @@ pub enum SchemaChange {
     AddTable { table: String },
     ReorderFields { table: String },
     AddField { table: String, field: String },
+    BoundInteger { table: String, field: String },
     AddReference { table: String, field: String },
 }
 
@@ -47,6 +48,30 @@ fn array<'a>(value: &'a Json, key: &str) -> Result<&'a Vec<Json>, Error> {
         .get(key)
         .and_then(Json::as_array)
         .ok_or(Error::SchemaMismatch)
+}
+
+// A number-mode SDK upgrade can only tighten missing or wider int64 bounds.
+// Never infer a rename, scalar change or relaxation of an installed constraint.
+fn adds_safe_bounds(old: &Json, new: &Json) -> bool {
+    if old["scalar"] != "Int64" {
+        return false;
+    }
+    let mut bounded = old.clone();
+    for (key, limit) in [
+        ("min", -9_007_199_254_740_991_i64),
+        ("max", 9_007_199_254_740_991),
+    ] {
+        let prior = &old["constraints"][key];
+        if prior.is_null()
+            || prior[1]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .is_some_and(|n| if key == "min" { n < limit } else { n > limit })
+        {
+            bounded["constraints"][key] = serde_json::json!(["int64", limit.to_string()]);
+        }
+    }
+    descriptor_equal(&bounded, new)
 }
 
 fn changes(installed: &Json, target: &Json) -> Result<Vec<SchemaChange>, Error> {
@@ -81,13 +106,27 @@ fn changes(installed: &Json, target: &Json) -> Result<Vec<SchemaChange>, Error> 
         let new_fields = array(table, "fields")?;
         let mut prefix = table.clone();
         prefix["fields"] = old["fields"].clone();
-        if !descriptor_equal(old, &prefix)
-            || old_fields.len() > new_fields.len()
-            || !old_fields
-                .iter()
-                .all(|old| new_fields.iter().any(|new| descriptor_equal(old, new)))
-        {
+        if !descriptor_equal(old, &prefix) || old_fields.len() > new_fields.len() {
             return Err(unsupported());
+        }
+        for previous in old_fields {
+            let field = new_fields
+                .iter()
+                .find(|f| f["name"] == previous["name"])
+                .ok_or_else(unsupported)?;
+            if descriptor_equal(previous, field) {
+                continue;
+            }
+            if !adds_safe_bounds(previous, field) {
+                return Err(unsupported());
+            }
+            changes.push(SchemaChange::BoundInteger {
+                table: name.clone(),
+                field: field["name"]
+                    .as_str()
+                    .ok_or(Error::SchemaMismatch)?
+                    .to_owned(),
+            });
         }
         if old_fields
             .iter()
@@ -248,6 +287,15 @@ impl ManagedStore {
                         "ALTER TABLE {relation} RENAME COLUMN migration_f{index} TO f{ordinal}"
                     ))
                     .await?;
+                }
+            }
+            for (ordinal, field) in table.fields().iter().enumerate() {
+                if expected.iter().any(|change| matches!(change,
+                    SchemaChange::BoundInteger { table: name, field: key } if name == table.name() && key == &field.name)) {
+                    // PostgreSQL validates existing rows before the metadata can advance.
+                    tx.batch_execute(&format!(
+                        "ALTER TABLE {relation} ADD CHECK (f{ordinal} BETWEEN -9007199254740991 AND 9007199254740991)"
+                    )).await?;
                 }
             }
             let fields: Vec<_> = table

@@ -268,7 +268,7 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
       try {
         signal.throwIfAborted();
         result = await Promise.race([
-          Promise.resolve().then(() => { signal.throwIfAborted(); return transactionScope.run(token, () => handler(tx, request)); }),
+          Promise.resolve().then(() => { signal.throwIfAborted(); return transactionScope.run(token, () => Promise.resolve(handler(tx, request))); }),
           new Promise<never>((_, reject) => {
             stopped = () => reject(signal.reason);
             signal.addEventListener("abort", stopped, { once: true });
@@ -350,7 +350,7 @@ export async function initializeDatabase(schema: SchemaDefinition, connection: D
 
 export type SchemaChange =
   | { readonly kind: "add_table" | "reorder_fields"; readonly table: string }
-  | { readonly kind: "add_field" | "add_reference"; readonly table: string; readonly field: string };
+  | { readonly kind: "add_field" | "add_reference" | "bound_integer"; readonly table: string; readonly field: string };
 export type MigrationPlan = { readonly source: string; readonly changes: readonly SchemaChange[] };
 
 /** Apply supported upgrades using a provisioning connection. Set check to inspect

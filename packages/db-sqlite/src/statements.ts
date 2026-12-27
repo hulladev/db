@@ -13,7 +13,7 @@ export function prepareRead(compiler: SQLiteCompiler, operation: ReadOperation) 
     statement: compiler.readStatement(table, operation),
     decode(rows: readonly SQLiteRecord[]) {
       if (operation.method === "aggregate") return rows[0];
-      return rows.map(row => compiler.envelope(compiler.decode(table, row, operation.projection)));
+      return rows.map(row => compiler.envelope(compiler.wireRow(table, row, operation.projection)));
     },
   };
 }

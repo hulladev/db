@@ -167,53 +167,90 @@ fn failure(error: &Error, id: Option<u64>) -> Value {
     ) || matches!(error, Error::Database(error) if error.as_db_error().is_some());
     json!({"type":"error", "id":id, "error":{"code":code,"message":message}, "rolledBack":rolled_back})
 }
-// One bridge request may contain several statements. Charge the same cumulative
-// transaction budgets as interactive calls and reject nested requests.
-async fn execute_request(
-    request: Value,
-    read: ReadDb<'_>,
-    write: Option<&WriteDb<'_, ()>>,
-    remaining: &mut usize,
-    limits: InvocationLimits,
-    started: tokio::time::Instant,
-) -> Result<Value, Error> {
-    if request["method"] != "batch" {
-        *remaining = remaining.checked_sub(1).ok_or(Error::TransactionDeadline)?;
-        return execute_direct_operation(request, read, write).await;
+// Direct transactions share a budget across every exchange. Account for the
+// encoded operation and result, excluding only the private transport envelope.
+struct Budget {
+    remaining: InvocationLimits,
+    deadline: tokio::time::Instant,
+}
+
+struct ByteCounter(usize);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 += data.len();
+        Ok(data.len())
     }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Batch {
-        #[serde(rename = "method")]
-        _method: String,
-        operations: Vec<Value>,
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
-    let batch: Batch =
-        serde_json::from_value(request).map_err(|_| Error::InvalidInput("invalid batch".into()))?;
-    if batch.operations.is_empty() {
-        return Err(Error::InvalidInput("empty batch".into()));
-    }
-    *remaining = remaining
-        .checked_sub(batch.operations.len())
+}
+
+fn charge(available: &mut usize, value: &Value) -> Result<(), Error> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|_| Error::FunctionExecution)?;
+    *available = available
+        .checked_sub(counter.0)
         .ok_or(Error::TransactionDeadline)?;
-    let deadline = started + Duration::from_millis(limits.execution_ms);
-    let mut results = Vec::with_capacity(batch.operations.len());
-    let mut bytes = 2;
-    for operation in batch.operations {
-        if tokio::time::Instant::now() >= deadline {
+    Ok(())
+}
+
+impl Budget {
+    fn check_time(&self) -> Result<(), Error> {
+        if tokio::time::Instant::now() >= self.deadline {
             return Err(Error::TransactionDeadline);
         }
-        let result = execute_direct_operation(operation, read, write).await?;
-        bytes += serde_json::to_vec(&result)
-            .map_err(|_| Error::FunctionExecution)?
-            .len()
-            + usize::from(!results.is_empty());
-        if bytes > limits.output_bytes || tokio::time::Instant::now() >= deadline {
-            return Err(Error::TransactionDeadline);
-        }
-        results.push(result);
+        Ok(())
     }
-    Ok(Value::Array(results))
+
+    async fn execute(
+        &mut self,
+        request: Value,
+        read: ReadDb<'_>,
+        write: Option<&WriteDb<'_, ()>>,
+    ) -> Result<Value, Error> {
+        charge(&mut self.remaining.input_bytes, &request)?;
+        let batch = request["method"] == "batch";
+        let operations = if batch {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                #[serde(rename = "method")]
+                _method: String,
+                operations: Vec<Value>,
+            }
+            let batch: Batch = serde_json::from_value(request)
+                .map_err(|_| Error::InvalidInput("invalid batch".into()))?;
+            if batch.operations.is_empty() {
+                return Err(Error::InvalidInput("empty batch".into()));
+            }
+            // JSON array brackets and separators.
+            self.remaining.output_bytes = self
+                .remaining
+                .output_bytes
+                .checked_sub(batch.operations.len() + 1)
+                .ok_or(Error::TransactionDeadline)?;
+            batch.operations
+        } else {
+            vec![request]
+        };
+        self.remaining.operations = self
+            .remaining
+            .operations
+            .checked_sub(operations.len())
+            .ok_or(Error::TransactionDeadline)?;
+        let mut results = Vec::with_capacity(if batch { operations.len() } else { 0 });
+        for operation in operations {
+            self.check_time()?;
+            let result = execute_direct_operation(operation, read, write).await?;
+            charge(&mut self.remaining.output_bytes, &result)?;
+            self.check_time()?;
+            if !batch {
+                return Ok(result);
+            }
+            results.push(result);
+        }
+        Ok(Value::Array(results))
+    }
 }
 
 async fn run() -> Result<(), Error> {
@@ -331,19 +368,20 @@ async fn run() -> Result<(), Error> {
                     read.transaction_limits(limits.execution_ms).await?;
                     read.set_read_limits(limits.read_rows,limits.read_bytes)?;
                     let started = tokio::time::Instant::now();
-                    let mut remaining = limits.operations;
+                    let mut budget = Budget { remaining: limits, deadline: started + Duration::from_millis(limits.execution_ms) };
                     if let Some(operation) = statement {
                         // Check the response budget while rollback is still possible.
                         // Publish the prepared frame only after commit succeeds.
-                        let result = execute_request(operation, read, write.as_ref(), &mut remaining, limits, started).await?;
+                        let result = budget.execute(operation, read, write.as_ref()).await?;
                         let bytes = io.encode(json!({"type":"executed","result":result}))?;
+                        budget.check_time()?;
                         return Ok((Reply::Statement(bytes), true));
                     }
                     io.send(json!({"type":"begun"})).await?;
                     loop {
                         io.operation = None;
                         let command =
-                            match tokio::time::timeout_at(started + Duration::from_millis(limits.execution_ms), io.receive()).await
+                            match tokio::time::timeout_at(budget.deadline, io.receive()).await
                             {
                                 Ok(command) => command?,
                                 Err(_) => {
@@ -358,15 +396,16 @@ async fn run() -> Result<(), Error> {
                             Some(Command::Operation { id, operation }) => {
                                 io.operation = Some(id);
                                 let result =
-                                    execute_request(operation, read, write.as_ref(), &mut remaining, limits, started)
+                                    budget.execute(operation, read, write.as_ref())
                                         .await?;
                                 io.send(json!({"type":"operation_result","id":id,"result":result}))
                                     .await?;
                             }
                             Some(Command::Commit) => {
+                                budget.check_time()?;
                                 if development {
                                     let (read_rows,read_bytes) = read.read_usage()?;
-                                    for (name,used,maximum) in [("executionMs",started.elapsed().as_millis() as usize,limits.execution_ms as usize),("operations",limits.operations - remaining,limits.operations),("readRows",read_rows,limits.read_rows),("readBytes",read_bytes,limits.read_bytes)] {
+                                    for (name,used,maximum) in [("executionMs",started.elapsed().as_millis() as usize,limits.execution_ms as usize),("operations",limits.operations - budget.remaining.operations,limits.operations),("readRows",read_rows,limits.read_rows),("readBytes",read_bytes,limits.read_bytes)] {
                                         if used.saturating_mul(5) >= maximum.saturating_mul(4) { eprintln!("[hulla/db] direct transaction: {name} {used}/{maximum}"); }
                                     }
                                 }

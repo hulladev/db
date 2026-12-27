@@ -763,6 +763,11 @@ export function compileSchema(
           typeof field.hasDefault !== "boolean"
         )
           fail(`${name}.${key}`, "Invalid field descriptor");
+        // Enforce representability in SQL too, including arithmetic and count-only
+        // writes whose resulting column values never pass through a JS decoder.
+        if (field.scalar === "int64" && field.mode === "number" && field.target === undefined) {
+          fields[key] = field.min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER);
+        }
         if (field.hasDefault && field.target === undefined) field.parse(field.defaultValue);
       }
       const primaryKey = options.primaryKey ?? "id";

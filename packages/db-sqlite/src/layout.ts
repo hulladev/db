@@ -100,16 +100,21 @@ export class SQLiteLayout {
       return field;
     }).join(", ") : layout.selection;
   }
-  decode(table: CompiledTable, value: SQLiteRecord, projection?: readonly string[]): StoredRow {
+  // Normalize driver values only. The shared operation decoder owns application
+  // codecs on reads. Writes and replica storage may also need pre-commit validation.
+  wireRow(table: CompiledTable, value: SQLiteRecord, projection?: readonly string[]): StoredRow {
     const fields = projection ? projection.map(name => [name, table.fields[name]!] as const) : this.#layout.get(table.name)!.fields;
     return Object.fromEntries(fields.map(([name, field]) => {
       let item: unknown = value[name];
       if (item !== null && field.scalar === "json") item = JSON.parse(item as string);
       if (item !== null && field.scalar === "boolean") item = item === 1;
-      // Decode checks storage constraints and codecs, but transport stays in wire representation.
-      field.decode(item);
       return [name, item];
     }));
+  }
+  decode(table: CompiledTable, value: SQLiteRecord, projection?: readonly string[]): StoredRow {
+    const row = this.wireRow(table, value, projection);
+    for (const [name, item] of Object.entries(row)) table.fields[name]!.decode(item);
+    return row;
   }
   envelope(row: StoredRow, projection?: readonly string[]) {
     return { row: projection ? Object.fromEntries(projection.map(name => [name, row[name]])) : row, version: "1" };

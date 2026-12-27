@@ -1,3 +1,4 @@
+import { bunSQLiteDriver } from "@hulla/db-sqlite/bun";
 import { initializeDatabase, connectDatabase } from "./fixtures/open.ts";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -122,4 +123,32 @@ test("transaction deadlines roll back writes and invalidate late callbacks", asy
     barrier.resolve();
     await expect(late).rejects.toMatchObject({ code: "transaction_closed" });
   } finally { barrier.resolve(); await db.close(); }
+});
+
+test("a slow batch rolls back and read codecs run once per projected field", async () => {
+  let decodes = 0, slow = false;
+  const items = defineTable({ title: v.string().codec({
+    encode: (value: string) => value, decode(value) { decodes++; return value; },
+  }) });
+  const db = await initializeDatabase(defineSchema({ items }), {
+    transactionTimeoutMs: 20,
+    async open() {
+      const driver = await bunSQLiteDriver(":memory:");
+      return { close: () => driver.close(), async execute(sql, params) {
+        const rows = await driver.execute(sql, params);
+        if (slow && sql.startsWith("INSERT")) await Bun.sleep(35);
+        return rows;
+      } };
+    },
+  });
+  try {
+    await db.insert("items", { title: "saved" });
+    slow = true;
+    await expect(Promise.resolve(db.batch(q => [
+      q.insert("items", { title: "slow" }), q.select("items"),
+    ]))).rejects.toMatchObject({ code: "transaction_timeout" });
+    decodes = 0;
+    expect(await db.select("items", ["title"])).toEqual([{ title: "saved" }]);
+    expect(decodes).toBe(1);
+  } finally { await db.close(); }
 });

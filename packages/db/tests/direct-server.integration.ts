@@ -43,6 +43,27 @@ export default defineSchema({ Folders: folders, links, bookmarks, events, metric
   const generated = await import(pathToFileURL(resolve(root, "db/_generated/server.ts")).href);
   const { tasks } = await import(pathToFileURL(resolve(root, "db/_generated/tables.ts")).href) as { tasks: TableReference<typeof schema, "tasks"> };
   const database = db = generated.db as Database<typeof schema>;
+  // Thenable builders must start inside the transaction's async context.
+  const returned = await database.transaction(tx => tx.insert("tasks", { title: "direct return" }));
+  assert.equal(returned.title, "direct return");
+  assert.deepEqual(await database.transaction(tx => tx.batch(q => [
+    q.delete("tasks").where({ title: "direct return" }).affectedRows(), q.select("tasks"),
+  ])), [1, []]);
+  for (const limits of [{ inputBytes: 16 }, { outputBytes: 16 }]) {
+    const limited = createDatabase(schema, { url, namespace }, limits);
+    try {
+      await assert.rejects(Promise.resolve(limited.insert("tasks", { title: "outside budget" })), { code: "execution_limit" });
+      assert.deepEqual(await database.select("tasks"), []);
+    } finally { await limited.close(); }
+  }
+  const cumulative = createDatabase(schema, { url, namespace }, { outputBytes: 250 });
+  try {
+    await assert.rejects(cumulative.transaction(async tx => {
+      await tx.insert("tasks", { title: "a".repeat(100) });
+      await tx.batch(q => [q.insert("tasks", { title: "b".repeat(100) })]);
+    }), { code: "execution_limit" });
+    assert.deepEqual(await database.select("tasks"), []);
+  } finally { await cumulative.close(); }
   // One command must still pay for every operation and the full encoded tuple.
   for (const limits of [{ operations: 1 }, { outputBytes: 16 }]) {
     const limited = createDatabase(schema, { url, namespace }, limits);
