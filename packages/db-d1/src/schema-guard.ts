@@ -67,21 +67,24 @@ export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
     return { revision: row.revision, tables: row.tables, rows };
   }
 
+  async function readBatch(statements: readonly SQLiteStatement[]) {
+    // A cold read checks the complete contract in the very same snapshot.
+    // Concurrent first reads must agree on the pinned schema generation.
+    const pinned = epoch;
+    const check = pinned === undefined ? inspect : { sql: `SELECT 1 WHERE ${predicate}`, parameters: [pinned] };
+    const [current, ...rows] = await checkedBatch([check, ...statements]);
+    if (pinned === undefined) accept(current?.[0]);
+    else if (!current?.length) throw schemaMismatch();
+    if (rows.length !== statements.length || rows.some(result => !Array.isArray(result))) throw new Error("Missing D1 query result");
+    return rows;
+  }
+
   return {
     ready,
     async revision() { return (await head(false)).revision; },
     liveHead: (selection?: SQLiteStatement, beforeDiagnostic?: () => void) => head(true, selection, beforeDiagnostic),
-    async read(statement: SQLiteStatement) {
-      // A cold read checks the complete contract in the very same snapshot.
-      // Concurrent first reads must agree on the pinned schema generation.
-      const pinned = epoch;
-      const check = pinned === undefined ? inspect : { sql: `SELECT 1 WHERE ${predicate}`, parameters: [pinned] };
-      const [current, rows] = await checkedBatch([check, statement]);
-      if (pinned === undefined) accept(current?.[0]);
-      else if (!current?.length) throw schemaMismatch();
-      if (!rows) throw new Error("Missing D1 query result");
-      return rows;
-    },
+    readBatch,
+    async read(statement: SQLiteStatement) { return (await readBatch([statement]))[0]!; },
     async write(statements: readonly SQLiteStatement[]) {
       const parameters = [await ready()];
       // An invalid metadata ID aborts the entire batch if a migration raced the write.

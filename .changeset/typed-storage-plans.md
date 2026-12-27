@@ -6,3 +6,5 @@
 ---
 
 Share typed operations across dialect compilers. SQLite and PostgreSQL now support statement execution for static local function catalogues. D1 verifies the schema on first use by default. Callers relying on an immediate schema check must pass `verify: "open"`. Initialization still verifies eagerly. Upgrade the PostgreSQL adapter and its native binaries together for the single-command bridge protocol.
+
+Export portable schema and function types for declaration emit. Reject unsupported named statements during type checking. Group typed reads with D1 `readBatch`. Reuse prepared statements in Bun and use direct affected-row counts on Node SQLite and PostgreSQL where rollback checks permit. The PostgreSQL bridge now requires protocol version 1 before opening a connection.

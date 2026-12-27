@@ -20,6 +20,7 @@ export type { StorageExecution, StorageChange } from "../storage-execution.ts";
 export { QueryOperation, MutationOperation, readonly as readonlyResult } from "../handles.ts";
 export { statementFunctions } from "../statement-functions.ts";
 export type { StatementCatalogue, StatementBindings } from "../statement-functions.ts";
-export type { RequestOperation } from "../database.ts";
+export { readBatch } from "../read-batch.ts";
+export type { StatementOperation, RequestOperation } from "../database.ts";
 export { isWrite } from "../storage-operation.ts";
 export type { StorageOperation, ReadOperation, WriteOperation, Sort } from "../storage-operation.ts";

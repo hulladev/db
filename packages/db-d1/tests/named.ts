@@ -3,7 +3,7 @@ import { defineSchema, defineTable, v } from "@hulla/db";
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import { schema } from "../../db/tests/fixtures/local-schema.ts";
 import { invalidOutput } from "../../db/tests/fixtures/local-functions.ts";
-import { tasks, exercise } from "../../db/tests/fixtures/statement-contract.ts";
+import { tasks, exercise, stock, inventory, exerciseStock } from "../../db/tests/fixtures/statement-contract.ts";
 
 const restricted = schema.mutation(({ db, identity }) => {
   if (identity !== "editor") throw new Error("Forbidden");
@@ -40,6 +40,10 @@ export default {
         return env.DB.batch(items.map(item => item.statement));
       },
     };
+    if (path === "/stock") {
+      const inventoryDb = await d1.initialize({ schema: inventory, binding, functions: stock });
+      return Response.json(await exerciseStock(inventoryDb.functions));
+    }
     const options = { schema, binding, functions, identity: "editor" };
     if (path === "/init") {
       const db = await d1.initialize(options);
@@ -62,6 +66,17 @@ export default {
       return Response.json({ calls, first, second });
     }
     const db = await d1(options);
+    if (path === "/batch") {
+      const foreign = await rejected(() => db.readBatch(q => [q.select("tasks"), db.select("tasks")]));
+      const unsupported = await rejected(() => db.readBatch(q => [
+        q.select("tasks"), q.select("tasks").where("title", "like", "%"),
+      ]));
+      const results = await db.readBatch(q => {
+        const tasks = q.select("tasks");
+        return [tasks.limit(5), tasks.aggregate(a => ({ total: a.count() })), tasks.where({ title: "missing" }).unique()];
+      });
+      return Response.json({ calls, foreign, unsupported, results });
+    }
     if (path === "/invalid") {
       const invalid = {
         asyncWrite: schema.mutation(async ({ db }) => { await db.delete("tasks").where(true); }),

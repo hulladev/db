@@ -128,7 +128,17 @@ The [PostgreSQL compiler](../crates/hulladb_postgres/src/managed/compiler.rs) us
 
 Use `execution: "statement"` on a static catalogue of synchronous direct-return handlers. Supply input validators as usual. The runtime validates inputs before dispatch and rejects foreign builders or additional operation roots. The instance keeps subscriptions, invalidations and lifecycle management. Limits on interactive callbacks do not time out input validators in statement mode. Keep validation bounded and free of external side effects. Remote managed handlers keep their own authorization and transaction policy.
 
-On embedded SQLite, standalone reads and simple single inserts use SQLite's implicit transaction. Updates, deletes, conflict handling, bulk inserts and pre-commit checks retain explicit rollback. On D1, named handlers always follow the statement contract. The default `verify: "first-use"` combines the first ordinary selection and contract check in one batch. Use `verify: "open"` for readiness checks that must fail before any operations are submitted. A write-first request still verifies before writing.
+On embedded SQLite, standalone reads and simple single inserts use SQLite's implicit transaction. A driver that returns the direct change count in the same call, including Node SQLite, can also run count-only updates and deletes this way. Row-returning updates and deletes, conflict handling, bulk inserts and pre-commit checks retain explicit rollback. Bun uses its [bounded per-connection statement cache](https://bun.sh/docs/runtime/sqlite#query) and a separate `changes()` query for counts. Cascades must never inflate the number of directly affected rows. On D1, named handlers always follow the statement contract. The default `verify: "first-use"` combines the first ordinary selection and contract check in one batch. Use `verify: "open"` for readiness checks that must fail before any operations are submitted. A write-first request still verifies before writing.
+
+PostgreSQL negotiates the bridge protocol once per process before any connection details are sent. Plain `affectedRows()` uses the native count and safe-integer check. An `expectRows` predicate still runs inside a transaction before commit.
+
+### Measuring statement costs
+
+In a local Miniflare run with a text primary key, one integer column and no secondary indexes, a warm projected update read seven rows and wrote three across four SQL statements. The application changed one row. The global and table revisions accounted for two writes. A stale conditional update with `affectedRows()` read four rows and wrote zero. Three prepared inserts in one batch wrote eight rows including index entries and both revisions. Batching amortizes the revision updates. Measurements vary with indexes, triggers, first writes and cascading relationships.
+
+Three independent D1 reads via [readBatch](../packages/db-d1/README.md#read-several-results-in-one-request) took one binding call and four statements including verification. The corresponding individual reads take three calls and six statements. These counts describe the adapter's top-level SQL. They exclude work inside triggers.
+
+To measure public type costs, run `bun scripts/release/declarations.ts <installed-consumer> [tsc]` in this repository. The consumer must contain the core package and all three adapters. The check emits a catalogue with 30 tables and 60 operations, records compiler diagnostics and checks a second consumer against only the emitted declarations. It also runs during installed archive verification.
 
 ## Declarations and application instances
 

@@ -29,6 +29,15 @@ class Operation<T> implements DatabaseOperation<T> {
     }
     return result.#execute();
   }
+  static runBatch(scope: StatementScope, plans: unknown): Promise<unknown>[] {
+    const batch = Array.isArray(plans) ? Array.from(plans) : [];
+    if (!batch.length || scope.attempted || new Set(batch).size !== batch.length
+      || !batch.every(plan => plan instanceof Operation && plan.#scope === scope)) {
+      if (plans instanceof Promise) void plans.catch(() => {});
+      throw new TypeError("Return distinct read operations from the supplied batch database");
+    }
+    return batch.map(plan => plan.#execute());
+  }
   protected assertUnstarted() {
     if (this.#result) throw new TypeError("Cannot modify a database operation after execution starts");
   }
@@ -51,6 +60,7 @@ class Operation<T> implements DatabaseOperation<T> {
 }
 
 export const runStatement = Operation.run;
+export const runBatch = Operation.runBatch;
 export function operation<T>(execute: () => Promise<T>, scope?: StatementScope): DatabaseOperation<T> { return new Operation(execute, scope); }
 
 type CheckRows = (result: unknown) => void;

@@ -5,10 +5,10 @@ import { liveQueries } from "./live.ts";
 import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, StatementDatabase, SchemaDefinition } from "@hulla/db";
 import {
   DatabaseError, MutationOperation, parsePatch, prepareInsert, type Predicate,
-  statementFunctions, type StatementCatalogue, type StatementBindings, type CompiledTable,
+  readBatch, type StatementOperation, statementFunctions, type StatementCatalogue, type StatementBindings, type CompiledTable,
 } from "@hulla/db/internal/engine";
 import {
-  SQLiteCompiler, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
+  prepareRead, SQLiteCompiler, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
 } from "@hulla/db-sqlite/internal/statements";
 
 /** Structural subset shared by Cloudflare's D1Database and D1DatabaseSession. */
@@ -58,6 +58,9 @@ type Options<S extends SchemaDefinition, P extends Prepared, F extends Statement
 export interface D1DatabaseHandle<S extends SchemaDefinition, F extends StatementCatalogue = {}> extends StatementDatabase<S> {
   readonly functions: StatementBindings<F>;
   live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options?: { pollIntervalMs?: number; maxDurationMs?: number }): QueryHandle<T>;
+  readBatch<const T extends readonly [StatementOperation, ...StatementOperation[]]>(
+    build: (db: ReadDatabase<S>) => T,
+  ): Promise<{ [I in keyof T]: Awaited<T[I]> }>;
   readonly prepare: {
     insert<T extends Table<S>>(name: T, input: Insert<S, T>): D1Write<Id<S, T>>;
     upsert<T extends Table<S>>(name: T, input: Insert<S, T>): D1Write<Id<S, T>>;
@@ -127,6 +130,13 @@ async function open<S extends SchemaDefinition, P extends Prepared, const F exte
   return {
     ...database,
     functions: bound,
+    readBatch(build) {
+      return readBatch(schema, build, async operations => {
+        const plans = operations.map(operation => prepareRead(compiler, operation));
+        const rows = await guard.readBatch(plans.map(plan => plan.statement));
+        return plans.map((plan, index) => plan.decode(rows[index]!));
+      });
+    },
     live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
       watch ??= liveQueries(schema, compiler, guard.liveHead, liveCallLimit);
       return watch(query, options.pollIntervalMs ?? 2000, options.maxDurationMs ?? 300_000);

@@ -27,6 +27,36 @@ By default `d1` verifies the installed schema on first use. Opening an unused ha
 
 Use `verify: "open"` for a readiness check or when you must detect a mismatch before other work starts. Code that previously relied on `await d1(...)` alone to verify connectivity or the schema should pass this option explicitly. `d1.initialize` always verifies during initialization.
 
+## Read several results in one request
+
+Use `readBatch` for independent reads that should share a snapshot. Return a tuple of builders synchronously. Each result gets its usual decoding, projection and position in the tuple. The adapter verifies ownership and compiles every read before submitting one native batch. One schema check covers all reads. A failing check or decoder rejects the whole result.
+
+```ts
+import { defineSchema, defineTable, v } from "@hulla/db";
+import { d1 } from "@hulla/db-d1";
+import type { D1Database } from "@cloudflare/workers-types";
+
+const schema = defineSchema({
+  offers: defineTable({ sku: v.string(), price: v.int64() }, {
+    primaryKey: "sku", keyGeneration: "none",
+  }),
+});
+
+export async function offers(binding: D1Database, ceiling: number) {
+  const db = await d1({ schema, binding });
+  const [rows, summary] = await db.readBatch(q => {
+    const matches = q.select("offers").where("price", "<", ceiling);
+    return [
+      matches.orderBy("price").limit(20),
+      matches.aggregate(a => ({ total: a.count() })),
+    ];
+  });
+  return { rows, total: summary.total };
+}
+```
+
+For multiple keys from one table with the same projection, use one `where("sku", "in", keys)` selection when the keys fit the parameter budget. A batch still executes one SQL statement for each requested result. Keep atomic writes on `db.batch`.
+
 ## Named queries and mutations
 
 Pass a static catalogue of direct-return declarations to `d1` or `d1.initialize`. The same declarations also work on SQLite and PostgreSQL. Pass a verified identity per Worker request. It defaults to `null` and is typed as `unknown`, so narrow it before building the owner filter. This example uses Zod as the application's Standard Schema validator.
@@ -66,7 +96,7 @@ export async function entries(env: Env, verifiedUserId: string) {
 Await `operations.list()` or `operations.rename(edit)` on the returned object. A missed predicate returns an empty array. Calls run independently. D1 exposes request-scoped promises here. Use `db.live` separately for revision polling. A function registry grants no network access by itself. Keep handler code on the server and choose which operations to expose.
 
 - Return one builder synchronously from the provided `db`. Inputs may use asynchronous Standard Schema validation. The adapter checks the plan before sending it to the same executor used for direct statements.
-- TypeScript rejects async handlers and output validators in the D1 catalogue. Registration verifies schema ownership and rejects extensions, limits, replicas and output validators. Invalid runtime returns, multiple statement roots, premature execution and foreign builders fail before the handler's statement reaches storage.
+- TypeScript rejects async handlers, output validators, extensions, limits, bulk inserts, conflict handlers, row expectations, cursor pagination and grouped aggregates in the D1 catalogue. Dynamic predicates and driver-specific scalar support are checked at execution. Registration verifies schema ownership and rejects extensions, limits, replicas and output validators. Invalid runtime returns, multiple statement roots, premature execution and foreign builders fail before the handler's statement reaches storage.
 - The guarantee covers operations on the supplied handle. Keep external effects and captured database handles out of handlers. Project the returned columns in SQL. JavaScript code running after a successful D1 write cannot undo it.
 - Keep keyed upserts, grouped writes and request receipts on the native prepared batch path. Interactive transaction functions stay on SQLite or PostgreSQL.
 

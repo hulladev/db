@@ -50,3 +50,37 @@ export async function named(binding: D1Database) {
   // @ts-expect-error Output validation cannot roll back a completed statement.
   await d1({ schema, binding, functions: { checked } });
 }
+
+export async function capabilities(binding: D1Database) {
+  const schema = defineSchema({ notes: defineTable({ title: v.string() }) });
+  const limited = schema.query({ limits: { readRows: 10 }, handler: ({ db }) => db.select("notes") });
+  const extended = schema.query.extend(() => ({}))(({ db }) => db.select("notes"));
+  const bulk = schema.mutation(({ db }) => db.insert("notes", [{ title: "two" }]).returning(["title"]));
+  const checked = schema.mutation(({ db }) => db.delete("notes").expectRows(1).where(true).affectedRows());
+  const conflict = schema.mutation(({ db }) => db.insert("notes", { title: "one" }).onConflict(({ on }) => on("id").skip()));
+  const page = schema.query(({ db }) => db.select("notes").paginate({ limit: 3 }));
+  const grouped = schema.query(({ db }) => db.select("notes").groupBy("title").aggregate(a => ({ n: a.count() })).limit(2));
+  // @ts-expect-error Limits require interactive execution.
+  await d1({ schema, binding, functions: { limited } });
+  // @ts-expect-error Context extensions require interactive execution.
+  await d1({ schema, binding, functions: { extended } });
+  // @ts-expect-error Multiple inserts require a prepared batch.
+  await d1({ schema, binding, functions: { bulk } });
+  // @ts-expect-error Precommit row checks survive the whole write chain.
+  await d1({ schema, binding, functions: { checked } });
+  // @ts-expect-error Conflict handlers require interactive execution.
+  await d1({ schema, binding, functions: { conflict } });
+  // @ts-expect-error Keyset pagination requires PostgreSQL.
+  await d1({ schema, binding, functions: { page } });
+  // @ts-expect-error Grouped aggregates require PostgreSQL.
+  await d1({ schema, binding, functions: { grouped } });
+  const db = await d1({ schema, binding });
+  const [rows, count] = await db.readBatch(q => [
+    q.select("notes", ["title"]), q.select("notes").aggregate(a => ({ total: a.count() })),
+  ]);
+  // @ts-expect-error The tuple preserves projections.
+  rows[0]?.id;
+  // @ts-expect-error PostgreSQL-only plans cannot be batched.
+  await db.readBatch(q => [q.select("notes").paginate({ limit: 3 })]);
+  return [rows[0]?.title, count.total] satisfies [string | undefined, number];
+}

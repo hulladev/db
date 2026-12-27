@@ -175,7 +175,7 @@ test("an in-flight Worker cannot read, write, or recover receipts through a reor
   try {
     assert.match((await stream.read()).value, /"title":"original"/);
     const results = await (await call("/migrate")).json();
-    assert.deepEqual(results, Object.fromEntries(["open", "initialize", "coldRead", "coldWrite", "coldLive", "coldRevision", "write", "statement", "withReceipt", "replay", "emptyReceipt", "empty", "read", "live", "revision"].map(key => [key, "schema_mismatch"])));
+    assert.deepEqual(results, Object.fromEntries(["open", "initialize", "coldRead", "readBatch", "coldWrite", "coldLive", "coldRevision", "write", "statement", "withReceipt", "replay", "emptyReceipt", "empty", "read", "live", "revision"].map(key => [key, "schema_mismatch"])));
     assert.equal((await stream.read()).value, "event: schema-mismatch\ndata: null\n\n");
     assert.equal((await stream.read()).done, true);
     assert.deepEqual(await (await call("/current")).json(), { rows: [{ sku: "a", title: "original", category: "game" }], revision: "2" });
@@ -190,6 +190,9 @@ test("named statements preserve direct D1 call counts and reject unsafe handlers
   assert.deepEqual(await json("/first-use"), { calls: [2, 2], first: [], second: [] });
   assert.deepEqual(await json("/cold-live"), { calls: [2], rows: [] });
   assert.deepEqual(await json("/cold-revision"), { calls: [1], revision: "0" });
+  assert.deepEqual(await json("/batch"), {
+    calls: [4], foreign: true, unsupported: true, results: [[], { total: 0 }, null],
+  });
   const direct = await json("/direct");
   const named = await json("/named");
   assert.deepEqual(named, direct);
@@ -199,5 +202,13 @@ test("named statements preserve direct D1 call counts and reject unsafe handlers
   assert.deepEqual(await json("/invalid"), {
     rejectedHandlers: ["asyncWrite", "twoWrites", "early", "foreign", "wrongSchema", "invalidOutput", "expectation", "chained", "bulk"],
     unauthorized: true, invalidInput: true, calls: [], rows: [], revision: "6",
+  });
+});
+
+test("D1 matches the shared nullable selection and stale write contract", async t => {
+  const { call } = await setupWorker(t, "tests/named.ts");
+  assert.deepEqual(await (await call("/stock")).json(), {
+    changed: 1, stale: 0, missing: { sku: "b" },
+    available: [{ sku: "a", version: 2 }, { sku: "b", version: 1 }, { sku: "c", version: 1 }],
   });
 });
