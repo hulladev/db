@@ -1,3 +1,4 @@
+import type { StorageOperation, FilteredWrite } from "./storage-operation.ts";
 import type { Page, PageOptions } from "./page.ts";
 import {
   compileSchema, prepareInsert, type CompiledTable,
@@ -109,7 +110,7 @@ export interface MutationContext<S extends SchemaDefinition, I = unknown> {
   readonly identity: I;
 }
 
-export type RequestOperation = (operation: Record<string, unknown>, validate?: (result: unknown) => void) => Promise<unknown>;
+export type RequestOperation = (operation: StorageOperation, validate?: (result: unknown) => void) => Promise<unknown>;
 
 /** Private transaction transport. Applications receive typed databases, never this channel. */
 export function transactionDatabase<S extends SchemaDefinition>(schema: S, writable: boolean, request: RequestOperation) {
@@ -172,7 +173,7 @@ export function createDatabase<S extends SchemaDefinition>(
   function filter(name: string, args: readonly unknown[]): Predicate[] {
     return predicateParser(name, table(name).fields)(args);
   }
-  async function affectedRows(operation: Record<string, unknown>, check?: (result: unknown) => void): Promise<number> {
+  async function affectedRows(operation: FilteredWrite & { projection?: never }, check?: (result: unknown) => void): Promise<number> {
     return await request({ ...operation, countOnly: true }, result => {
       if (typeof result !== "number" || !Number.isSafeInteger(result) || result < 0) throw new TypeError("Invalid database affected row count");
       check?.(result);
@@ -253,7 +254,7 @@ export function createDatabase<S extends SchemaDefinition>(
         return compiler.conflict(policy);
       }, expectation, async (selected, conflict, check) => {
         if (bulk && !values.length && !check) return [];
-        const result = await request({ method: "insert", table: name, values: bulk ? values : values[0], ...(selected ? { projection: selected } : {}), ...(conflict ? { conflict } : {}) }, check);
+        const result = await request({ method: "insert", table: name, values: bulk ? values : values[0]!, ...(selected ? { projection: selected } : {}), ...(conflict ? { conflict } : {}) }, check);
         return bulk ? rows(name, result, selected) : result === null && conflict?.action.kind === "skip" ? null : stored(name, result, selected);
       }, scope);
     },

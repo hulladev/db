@@ -1,3 +1,4 @@
+import type { StorageOperation } from "./storage-operation.ts";
 import { valueCodec, type ValueShape } from "./codec.ts";
 import { transactionDatabase } from "./database.ts";
 import { executeDefinition, isFunctionDefinition } from "./declarations.ts";
@@ -38,7 +39,7 @@ export function installWorker(application: WorkerApplication): void {
   const execute: Execute = async invocation => {
     let active = true, pending = 0;
     let tail: Promise<unknown> = Promise.resolve();
-    const request = (operation: Record<string, unknown>, validate?: (result: unknown) => void): Promise<unknown> => {
+    const request = (operation: StorageOperation, validate?: (result: unknown) => void): Promise<unknown> => {
       if (!active) return Promise.reject(new Error("Transaction context has expired"));
       pending++;
       const result = tail.then(async () => {

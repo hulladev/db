@@ -11,6 +11,8 @@ const db = sqlite({ schema, filename: './drafts.sqlite' })
 await db.insert('drafts', { title: 'A draft' })
 ```
 
+For local named operations, pass a static `functions` object and `execution: "statement"` when every handler immediately returns one builder. Keep the default `"transaction"` for interactive handlers and result checks that need rollback. See [execution modes](../../docs/architecture.md#choosing-execution-for-local-named-handlers).
+
 Schema imports are inert. `sqlite({...})` starts opening existing storage; operations
 wait automatically. `sqlite.initialize({...})` explicitly provisions fresh storage.
 Optional `ready()`, observable `state`/`subscribe()` and terminal `close()` expose the

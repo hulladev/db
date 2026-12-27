@@ -1,3 +1,4 @@
+use super::compiler::{Compiler, Insert, Statement, projection_columns};
 use std::{
     collections::BTreeSet,
     sync::{
@@ -196,40 +197,14 @@ impl<'a> ReadDb<'a> {
         projection: Option<&[String]>,
         offset: i64,
     ) -> Result<Vec<Row>, Error> {
-        if !(0..=9_007_199_254_740_991).contains(&offset) {
-            return Err(Error::InvalidInput(
-                "query offset must be a nonnegative safe integer".into(),
-            ));
-        }
-        if limit.is_some_and(|value| !(1..=9_007_199_254_740_991).contains(&value)) {
-            return Err(Error::InvalidInput(
-                "query limit must be a positive safe integer".into(),
-            ));
-        }
         let contract = self.schema.table(table)?;
-        let columns = projection_columns(self.schema, contract, projection)?;
-        let mut parameters: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(self.scope)];
-        let predicates =
-            super::predicate::compile(self.schema, contract, filters, &mut parameters)?;
-        let mut sql = format!(
-            "SELECT {columns} FROM {} WHERE {} ORDER BY {}",
-            self.schema.table_relation(contract),
-            predicates,
-            super::predicate::ordering(self.schema, contract, order)?,
-        );
-        if let Some(limit) = limit {
-            parameters.push(Box::new(limit));
-            sql.push_str(&format!(" LIMIT ${}", parameters.len()));
-        }
-        if offset != 0 {
-            parameters.push(Box::new(offset));
-            sql.push_str(&format!(" OFFSET ${}", parameters.len()));
-        }
+        let statement =
+            Compiler::new(*self).select(contract, filters, limit, order, projection, offset)?;
         self.reads
             .lock()
             .map_err(|_| Error::CorruptData)?
             .insert(table.to_owned());
-        self.query_rows(&sql, &parameter_refs(&parameters))
+        self.query_rows(&statement.sql, &parameter_refs(&statement.parameters))
             .await?
             .iter()
             .map(|row| decode_projected_row(contract, row, projection))
@@ -306,12 +281,6 @@ pub enum InsertConflictAction {
     Update { values: super::WriteValues },
 }
 
-struct PredicateWrite<'a> {
-    contract: &'a TableContract,
-    sql: String,
-    parameters: Vec<Box<dyn ToSql + Sync + Send>>,
-}
-
 pub struct WriteDb<'a, I> {
     pub(super) read: ReadDb<'a>,
     pub(super) context: &'a Context<I>,
@@ -361,9 +330,11 @@ impl<'a, I: Send + Sync + 'static> WriteDb<'a, I> {
         conflict: Option<&InsertConflict>,
     ) -> Result<Vec<Row>, Error> {
         let contract = self.read.schema.table(table)?;
-        let returning = projection_columns(self.read.schema, contract, projection)?;
-        let mut parameters: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
-        let mut tuples = Vec::with_capacity(inputs.len());
+        let mut insert = Insert::new(
+            contract,
+            inputs.len(),
+            projection_columns(self.read.schema, contract, projection)?,
+        );
         for input in inputs {
             let prepared = contract.prepare_insert(input)?;
             let generate = prepared.key_action() == InsertKeyAction::Generate;
@@ -385,71 +356,14 @@ impl<'a, I: Send + Sync + 'static> WriteDb<'a, I> {
                 values.insert(contract.primary_key().name.clone(), key);
             }
             contract.validate_row(&values)?;
-            let mut placeholders = Vec::with_capacity(contract.fields().len() + 2);
-            parameters.push(Box::new(self.context.scope));
-            placeholders.push(format!("${}", parameters.len()));
-            for field in contract.fields() {
-                parameters.push(parameter(field, &values[&field.name])?);
-                placeholders.push(format!("${}", parameters.len()));
-            }
-            placeholders.push("1".into());
-            tuples.push(format!("({})", placeholders.join(",")));
+            insert.push(self.context.scope, &values)?;
         }
-        let mut columns = vec!["_scope".to_owned()];
-        columns.extend((0..contract.fields().len()).map(|index| format!("f{index}")));
-        columns.push("_version".into());
-        let conflict_sql = if let Some(conflict) = conflict {
-            let fields: BTreeSet<_> = conflict.fields.iter().collect();
-            let primary =
-                conflict.fields.len() == 1 && conflict.fields[0] == contract.primary_key().name;
-            let unique = contract
-                .unique_constraints()
-                .iter()
-                .any(|key| key.fields().iter().collect::<BTreeSet<_>>() == fields);
-            if fields.is_empty() || fields.len() != conflict.fields.len() || !(primary || unique) {
-                return Err(Error::InvalidInput(
-                    "conflict target must be a complete primary or unique key".into(),
-                ));
-            }
-            let mut target = vec!["_scope".to_owned()];
-            for field in &conflict.fields {
-                target.push(self.read.schema.column(contract, field)?);
-            }
-            let action = match &conflict.action {
-                InsertConflictAction::Skip => "DO NOTHING".to_owned(),
-                InsertConflictAction::Update { values } => {
-                    let mut assignments = super::write_expression::assignments(
-                        self.read.schema,
-                        contract,
-                        values,
-                        true,
-                        &mut parameters,
-                    )?;
-                    assignments.push("_version=current._version+1".into());
-                    format!("DO UPDATE SET {}", assignments.join(","))
-                }
-            };
-            format!(" ON CONFLICT ({}) {action}", target.join(","))
-        } else {
-            String::new()
-        };
-        if tuples.is_empty() {
+        let Some(statement) = insert.compile(self.read.schema, conflict)? else {
             return Ok(Vec::new());
-        }
-        if parameters.len() > 65_535 {
-            return Err(Error::InvalidInput(
-                "insert has too many bound values".into(),
-            ));
-        }
-        let sql = format!(
-            "INSERT INTO {} AS current ({}) VALUES {}{conflict_sql} RETURNING {returning}",
-            self.read.schema.table_relation(contract),
-            columns.join(","),
-            tuples.join(",")
-        );
+        };
         let rows = self
             .read
-            .query_rows(&sql, &parameter_refs(&parameters))
+            .query_rows(&statement.sql, &parameter_refs(&statement.parameters))
             .await?;
         if !rows.is_empty() {
             self.dirty.store(true, Ordering::Relaxed);
@@ -645,43 +559,19 @@ impl<'a, I: Send + Sync + 'static> WriteDb<'a, I> {
         table: &str,
         filters: &[super::Predicate],
         update: Option<super::WriteValues>,
-    ) -> Result<PredicateWrite<'a>, Error> {
-        let contract = self.read.schema.table(table)?;
-        let mut parameters: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(self.context.scope)];
-        let predicates =
-            super::predicate::compile(self.read.schema, contract, filters, &mut parameters)?;
-        let relation = self.read.schema.table_relation(contract);
-        let sql = if let Some(values) = update {
-            let mut assignments = super::write_expression::assignments(
-                self.read.schema,
-                contract,
-                &values,
-                false,
-                &mut parameters,
-            )?;
-            assignments.push("_version=current._version+1".into());
-            format!(
-                "UPDATE {relation} AS current SET {} WHERE {predicates}",
-                assignments.join(",")
-            )
-        } else {
-            format!("DELETE FROM {relation} WHERE {predicates}")
-        };
+    ) -> Result<Statement<'a>, Error> {
+        let statement = Compiler::new(self.read).filtered_write(table, filters, update)?;
         self.read
             .reads
             .lock()
             .map_err(|_| Error::CorruptData)?
             .insert(table.to_owned());
-        Ok(PredicateWrite {
-            contract,
-            sql,
-            parameters,
-        })
+        Ok(statement)
     }
 
     async fn returning(
         &self,
-        statement: PredicateWrite<'_>,
+        statement: Statement<'_>,
         projection: Option<&[String]>,
     ) -> Result<Vec<Row>, Error> {
         let columns = projection_columns(self.read.schema, statement.contract, projection)?;
@@ -835,31 +725,6 @@ pub(super) fn decode_projected_row(
 
 /// Validate the external selection before SQL execution, including empty results.
 /// Physical column names never originate from caller input.
-pub(super) fn projection_columns(
-    schema: &ManagedSchema,
-    table: &TableContract,
-    projection: Option<&[String]>,
-) -> Result<String, Error> {
-    let mut columns = vec!["_version".to_owned()];
-    if let Some(fields) = projection {
-        if fields.is_empty() || fields.len() > table.fields().len() {
-            return Err(Error::InvalidInput(
-                "projection must select declared columns".into(),
-            ));
-        }
-        let mut seen = BTreeSet::new();
-        for field in fields {
-            if !seen.insert(field) {
-                return Err(Error::InvalidInput("duplicate projection column".into()));
-            }
-            columns.push(schema.column(table, field)?);
-        }
-    } else {
-        columns.extend((0..table.fields().len()).map(|index| format!("f{index}")));
-    }
-    Ok(columns.join(","))
-}
-
 /// Decode binary native date/time values without server timezone or DateStyle assumptions.
 pub(super) fn temporal_value(
     row: &PgRow,

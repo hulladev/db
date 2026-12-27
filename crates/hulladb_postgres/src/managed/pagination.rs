@@ -5,7 +5,8 @@ use tokio_postgres::types::ToSql;
 
 use super::{
     Error, ReadDb, Row,
-    db::{decode_projected_row, parameter, parameter_refs, projection_columns},
+    compiler::projection_columns,
+    db::{decode_projected_row, parameter, parameter_refs},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

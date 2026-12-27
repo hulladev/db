@@ -1,6 +1,6 @@
 # @hulla/db-d1
 
-Use a Cloudflare D1 binding from trusted Worker or Pages Functions code. This adapter shares Hulla schema definitions, field codecs and SQLite query generation. Each handle belongs to the request that owns its binding.
+Use a Cloudflare D1 binding from trusted Worker or Pages Functions code. This adapter uses schema definitions and codecs from `@hulla/db` and the compiler from `@hulla/db-sqlite`. Each handle belongs to the request that owns its binding.
 
 ```ts
 import { defineSchema, defineTable, v } from "@hulla/db";
@@ -22,6 +22,8 @@ const offers = await db.select("offers").where("price", "<", 2500n);
 ```
 
 Selections use the same query implementation as embedded SQLite, including its [query limitations](../../docs/sqlite.md).
+
+By default `d1` checks the installed contract during open. Use `d1({ schema, binding: env.DB, verify: "first-use" })` for request handlers that usually start with a read. The first selection checks the contract and fetches rows in a single batch. Mismatches reject the operation before returning data. Concurrent first reads must agree on the generation. Writes, live subscriptions and revision checks still verify before first use. Initialization always verifies on open.
 
 ## Named queries and mutations
 
@@ -153,7 +155,7 @@ The version on this development branch binds receipts to logical commands so ret
 await Bun.write("migrations/0002_offers.sql", d1.migration(nextSchema, previousSchema));
 ```
 
-Run `wrangler d1 migrations apply <database> --local` in development. Before applying the reviewed files with `--remote`, back up the database, stop requests and drain streams using the old contract. Resume with the matching Worker after the migration commits. Each handle captures the installed schema generation when it opens. Every read checks that generation in the same D1 snapshot, and every write checks it inside its atomic batch, including receipt recovery. An operation that races the migration either uses the old layout consistently or returns `schema_mismatch`. Active EventSource streams send a `schema-mismatch` event and close, allowing a fresh request to open the upgraded schema.
+Run `wrangler d1 migrations apply <database> --local` in development. Before applying the reviewed files with `--remote`, back up the database, stop requests and drain streams using the old contract. Resume with the matching Worker after the migration commits. Each handle captures the installed schema generation when it first verifies the contract. Every read checks that generation in the same D1 snapshot, and every write checks it inside its atomic batch, including receipt recovery. An operation that races the migration either uses the old layout consistently or returns `schema_mismatch`. Active EventSource streams send a `schema-mismatch` event and close, allowing a fresh request to open the upgraded schema.
 
 If a development database was initialized before the schema guard was added, drain Workers running that prototype and run `d1.initialize` once with its installed schema before accepting traffic on the new provider. Generated upgrades also install the guard. Custom migration SQL must update the singleton metadata contract in place so the database trigger advances the generation.
 

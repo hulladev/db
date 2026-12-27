@@ -1,14 +1,14 @@
-import { generation, installGuard, schemaGuard, schemaMismatch } from "./schema-guard.ts";
+import { schemaGuard, schemaMismatch } from "./schema-guard.ts";
 import { authoritative, initialStatements, migration } from "./migration.ts";
 import { statementsFor } from "./statements.ts";
 import { liveQueries } from "./live.ts";
 import type { DatabaseOperation, QueryHandle, MutationHandle, Id, Insert, Patch, ReadDatabase, StatementDatabase, SchemaDefinition } from "@hulla/db";
 import {
-  DatabaseError, MutationOperation, parsePatch, prepareInsert,
+  DatabaseError, MutationOperation, parsePatch, prepareInsert, type Predicate,
   statementFunctions, type StatementCatalogue, type StatementBindings, type CompiledTable,
 } from "@hulla/db/internal/engine";
 import {
-  SQLiteEngine, SQLiteLayout, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
+  SQLiteCompiler, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement, type SQLiteValue,
 } from "@hulla/db-sqlite/internal/statements";
 
 /** Structural subset shared by Cloudflare's D1Database and D1DatabaseSession. */
@@ -48,6 +48,8 @@ export interface D1Write<K = unknown> {
 type Options<S extends SchemaDefinition, P extends Prepared, F extends StatementCatalogue> = {
   schema: S;
   binding: Binding<P>;
+  /** Defer contract verification to the first operation. Initialization always verifies. */
+  verify?: "open" | "first-use";
   liveCallLimit?: number;
   functions?: F;
   /** Trusted request identity. Defaults to null. */
@@ -67,37 +69,29 @@ export interface D1DatabaseHandle<S extends SchemaDefinition, F extends Statemen
 }
 
 async function open<S extends SchemaDefinition, P extends Prepared, const F extends StatementCatalogue = {}>(
-  { schema, binding, liveCallLimit = 32, functions, identity = null }: Options<S, P, F>, initialize: boolean,
+  { schema, binding, verify = "open", liveCallLimit = 32, functions, identity = null }: Options<S, P, F>, initialize: boolean,
 ): Promise<D1DatabaseHandle<S, F>> {
   authoritative(schema);
+  if (verify !== "open" && verify !== "first-use") throw new TypeError("Invalid D1 verification mode");
   if (!Number.isSafeInteger(liveCallLimit) || liveCallLimit < 1) throw new RangeError("liveCallLimit must be a positive integer");
   // Validate registration before provisioning. No caller receives the bound
   // functions until storage and the request-owned executor are ready.
   const bound = functions === undefined ? Object.freeze({}) as StatementBindings<F>
     : statementFunctions(schema, functions, identity, (op, validate) => statements.execute(op, validate));
   const storage = executor(binding);
-  const layout = new SQLiteLayout(schema);
+  const compiler = new SQLiteCompiler(schema);
   const marker = "_hulla_d1_meta";
   const exists = async () => (await storage.execute("SELECT name FROM sqlite_schema WHERE name = ?", [marker])).length > 0;
   if (initialize && !await exists()) {
     try {
-      await storage.batch(initialStatements(layout));
+      await storage.batch(initialStatements(compiler));
     } catch (error) {
       // A concurrent initializer can win the whole DDL batch.
       if (!await exists()) throw error;
     }
   }
-  const inspect = () => storage.execute(`SELECT contract, CAST(${generation} AS TEXT) AS epoch FROM ${marker} WHERE id=1`);
-  let [meta] = await inspect();
-  if (meta?.contract !== layout.contract) throw schemaMismatch();
-  if (initialize && meta.epoch === null) {
-    await storage.batch(installGuard);
-    [meta] = await inspect();
-    if (meta?.contract !== layout.contract) throw schemaMismatch();
-  }
-  if (typeof meta.epoch !== "string") throw new Error("Run d1.initialize to install the D1 schema guard");
-  const guard = schemaGuard(storage, meta.epoch);
-  const engine = new SQLiteEngine({ execute: (sql, parameters) => guard.read({ sql, parameters: parameters ?? [] }) }, schema);
+  const guard = schemaGuard(storage, compiler.contract);
+  if (initialize || verify === "open") await guard.ready(initialize);
   const markers = "_hulla_d1_table_revisions";
   // Bind a receipt to logical field names and wire values, which survive physical column renames.
   type Command = { table: CompiledTable; statement: SQLiteStatement; method: string; fields: (string | undefined)[] };
@@ -111,61 +105,59 @@ async function open<S extends SchemaDefinition, P extends Prepared, const F exte
     const encoded = table.fields[name]!.encode(value);
     return typeof encoded === "bigint" ? encoded.toString() : encoded;
   }
+  function byKey(table: CompiledTable, key: unknown): Predicate[] {
+    const field = table.primaryKey;
+    return [{ kind: "compare", field, operator: "=", operand: { kind: "value", value: encode(table, field, key) } }];
+  }
   function insertion<T extends Table<S>>(name: T, input: Insert<S, T>, upsert: boolean) {
-    const table = engine.table(name);
+    const table = compiler.table(name);
     const parsed = prepareInsert(schema, name, input, false);
     const encoded = Object.fromEntries(Object.entries(parsed).map(([field, value]) => [field, encode(table, field, value)]));
     if (upsert && !Object.hasOwn(encoded, table.primaryKey)) throw new TypeError("D1 upserts require an explicit primary key");
-    const row = engine.prepareRow(table, encoded);
-    const statement = engine.insertStatement(table, row);
-    let sql = statement.sql;
-    if (upsert) {
-      const fields = Object.keys(table.fields).filter(field => field !== table.primaryKey);
-      const assignments = fields.map(field => engine.column(table, field)).map(column => `${column} = excluded.${column}`);
-      sql += ` ON CONFLICT (${engine.column(table, table.primaryKey)}) `;
-      sql += assignments.length ? `DO UPDATE SET ${assignments.join(", ")}` : "DO NOTHING";
-    }
+    const row = compiler.prepareRow(table, encoded);
+    const statement = compiler.insertStatement(table, row, upsert);
     const key = table.fields[table.primaryKey]!.decode(row[table.primaryKey]) as Id<S, T>;
-    return write(table, key, { ...statement, sql }, upsert ? "upsert" : "insert",
+    return write(table, key, statement, upsert ? "upsert" : "insert",
       Object.keys(table.fields).map(field => field === table.primaryKey || Object.hasOwn(input, field) ? field : undefined));
   }
 
-  const head = { sql: `SELECT CAST(revision AS TEXT) AS revision FROM ${marker} WHERE id = 1 AND ${guard.predicate}`, parameters: guard.parameters };
   async function revision() {
-    const [row] = await storage.execute(head.sql, head.parameters);
+    const { predicate, parameters } = await guard.ready();
+    const [row] = await storage.execute(`SELECT CAST(revision AS TEXT) AS revision FROM ${marker} WHERE id = 1 AND ${predicate}`, parameters);
     if (typeof row?.revision !== "string") throw schemaMismatch();
     return row.revision;
   }
-  const statements = statementsFor(schema, engine, guard);
+  const statements = statementsFor(schema, compiler, guard);
   const { database, invalidate } = statements;
-  const watch = liveQueries(schema, { execute: storage.execute, batch: guard.checkedBatch }, { sql: `SELECT CAST(revision AS TEXT) AS revision,
-    (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${markers}) AS tables FROM ${marker} WHERE id=1 AND ${guard.predicate}`, parameters: guard.parameters }, liveCallLimit);
+  const liveHead = async () => {
+    const { predicate, parameters } = await guard.ready();
+    return { sql: `SELECT CAST(revision AS TEXT) AS revision,
+      (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${markers}) AS tables FROM ${marker} WHERE id=1 AND ${predicate}`, parameters };
+  };
+  let watch: ReturnType<typeof liveQueries<S>> | undefined;
   return {
     ...database,
     functions: bound,
     live<T>(query: (db: ReadDatabase<S>) => DatabaseOperation<T>, options: { pollIntervalMs?: number; maxDurationMs?: number } = {}) {
+      watch ??= liveQueries(schema, compiler, { execute: storage.execute, batch: guard.checkedBatch }, liveHead, liveCallLimit);
       return watch(query, options.pollIntervalMs ?? 2000, options.maxDurationMs ?? 300_000);
     },
     prepare: {
       insert: <T extends Table<S>>(name: T, input: Insert<S, T>) => insertion(name, input, false),
       upsert: <T extends Table<S>>(name: T, input: Insert<S, T>) => insertion(name, input, true),
       update<T extends Table<S>>(name: T, key: Id<S, T>, patch: Patch<S, T>) {
-        const table = engine.table(name);
-        const parameters: SQLiteValue[] = [];
-        const values = parsePatch(schema, name, patch);
-        const assignments = Object.entries(values).map(([field, value]) =>
-          `${engine.column(table, field)} = ${engine.bind(table, field, encode(table, field, value), parameters)}`);
-        if (!assignments.length) throw new TypeError("D1 updates require at least one field");
-        const primary = table.primaryKey;
-        const where = `${engine.column(table, primary)} = ${engine.bind(table, primary, encode(table, primary, key), parameters)}`;
-        return write(table, key, { sql: `UPDATE ${engine.physical(table)} SET ${assignments.join(", ")} WHERE ${where}`, parameters }, "update", [...Object.keys(values), primary]);
+        const table = compiler.table(name);
+        const patchValues = Object.entries(parsePatch(schema, name, patch));
+        if (!patchValues.length) throw new TypeError("D1 updates require at least one field");
+        const values = Object.fromEntries(patchValues.map(([field, value]) =>
+          [field, { kind: "value" as const, value: encode(table, field, value) }]));
+        const statement = compiler.mutationStatement(table, { method: "update", table: name, filters: byKey(table, key), values });
+        return write(table, key, statement, "update", [...Object.keys(values), table.primaryKey]);
       },
       delete<T extends Table<S>>(name: T, key: Id<S, T>) {
-        const table = engine.table(name);
-        const parameters: SQLiteValue[] = [];
-        const primary = table.primaryKey;
-        const where = `${engine.column(table, primary)} = ${engine.bind(table, primary, encode(table, primary, key), parameters)}`;
-        return write(table, key, { sql: `DELETE FROM ${engine.physical(table)} WHERE ${where}`, parameters }, "delete", [primary]);
+        const table = compiler.table(name);
+        const statement = compiler.mutationStatement(table, { method: "delete", table: name, filters: byKey(table, key) });
+        return write(table, key, statement, "delete", [table.primaryKey]);
       },
     },
     batch(writes: readonly D1Write[], options?: { requestId?: string }): MutationHandle<void> {
@@ -175,7 +167,7 @@ async function open<S extends SchemaDefinition, P extends Prepared, const F exte
         const statements = writes.map(command => {
           const prepared = commands.get(command);
           if (!prepared) throw new TypeError("D1 write belongs to another database handle");
-          engine.markWritten(affected, prepared.table.name, prepared.method === "delete");
+          compiler.markWritten(affected, prepared.table.name, prepared.method === "delete");
           if (options?.requestId !== undefined) {
             const values: [string, SQLiteValue][] = [];
             for (const [i, field] of prepared.fields.entries()) {

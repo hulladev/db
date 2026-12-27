@@ -1,7 +1,7 @@
 import { schemaMismatch, type schemaGuard } from "./schema-guard.ts";
 import type { DatabaseOperation, QueryHandle, ReadDatabase, SchemaDefinition } from "@hulla/db";
-import { DatabaseError, QueryOperation, readonlyResult, transactionDatabase } from "@hulla/db/internal/engine";
-import { SQLiteEngine, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
+import { isWrite, DatabaseError, QueryOperation, readonlyResult, transactionDatabase } from "@hulla/db/internal/engine";
+import { executeRead, type SQLiteCompiler, type SQLiteBatchExecutor, type SQLiteRecord, type SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
 
 type Head = { revision: string; tables: Record<string, string> };
 function readHead(row: SQLiteRecord | undefined): Head {
@@ -23,9 +23,9 @@ type Observer = {
 };
 
 export function liveQueries<S extends SchemaDefinition>(
-  schema: S,
+  schema: S, compiler: SQLiteCompiler,
   storage: Pick<SQLiteBatchExecutor, "execute"> & { batch: ReturnType<typeof schemaGuard>["checkedBatch"] },
-  head: SQLiteStatement,
+  getHead: () => Promise<SQLiteStatement>,
   callLimit: number,
 ) {
   const observers = new Set<Observer>();
@@ -66,6 +66,7 @@ export function liveQueries<S extends SchemaDefinition>(
     schedule();
     try {
       consume();
+      const head = await getHead();
       const [row] = await storage.execute(head.sql, head.parameters);
       const current = readHead(row);
       await Promise.all(due.map(observer => observers.has(observer) ? observer.poll(current) : undefined));
@@ -89,21 +90,17 @@ export function liveQueries<S extends SchemaDefinition>(
     async function snapshot(observed?: Observer) {
       let revision: Head | undefined;
       let target: string | undefined;
-      const engine = new SQLiteEngine({
-        async execute(sql, parameters = []) {
-          if (revision !== undefined) throw new TypeError("A live query must select one result set");
+      const db = transactionDatabase(schema, false, operation => {
+        if (isWrite(operation) || target !== undefined) throw new TypeError("A live query must select one result set");
+        target = compiler.physical(compiler.table(operation.table));
+        return executeRead(compiler, operation, async statement => {
           if (observed && !observers.has(observed)) throw reconnect();
           consume();
-          const [marker, rows] = await storage.batch([head, { sql, parameters }], consume);
+          const [marker, rows] = await storage.batch([await getHead(), statement], consume);
           revision = readHead(marker?.[0]);
           if (!rows) throw new Error("Missing D1 query snapshot");
           return rows;
-        },
-      }, schema);
-      const db = transactionDatabase(schema, false, operation => {
-        if (target !== undefined) throw new TypeError("A live query must select one result set");
-        target = engine.physical(engine.table(String(operation.table)));
-        return engine.operation(operation);
+        });
       }) as ReadDatabase<S>;
       const data = await query(db);
       if (revision === undefined || target === undefined) throw new TypeError("A live query must use its supplied database");

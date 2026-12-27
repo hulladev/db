@@ -11,6 +11,8 @@ const db = postgres({ schema, url: process.env.DATABASE_URL, namespace: 'app' })
 await db.insert('tasks', { title: 'A task' })
 ```
 
+For local named operations, pass a static `functions` object and `execution: "statement"` when every handler immediately returns one builder. Keep the default `"transaction"` for interactive handlers and result checks that need rollback. See [execution modes](../../docs/architecture.md#choosing-execution-for-local-named-handlers). Deploy the adapter and its matching native executables together. A custom `HULLADB_ENGINE` must support the private `execute` command. Roll back both together if necessary. This change requires no data migration.
+
 Schema imports are inert; `postgres({...})` starts the instance. Optional `functions`
 selects one handler barrel or build-time glob. Handlers use `ctx.db` and can be shared
 between instances of the same schema. Optional `ready()`, `state`/`subscribe()` and

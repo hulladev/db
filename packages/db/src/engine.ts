@@ -1,3 +1,4 @@
+import type { StatementCatalogue } from "./statement-functions.ts";
 import type { SchemaDefinition } from "./schema.ts";
 import type { ReadDatabase, WriteDatabase } from "./database.ts";
 import type { SourcesOf } from "./connection-options.ts";
@@ -8,7 +9,10 @@ export { createDatabase } from "./database-instance.ts";
 export { registerDatabaseFactory } from "./database-instance.ts";
 export type { Database, DatabaseState, FunctionBindings, SourceFunctions } from "./database-instance.ts";
 export type DatabaseOptions<S extends SchemaDefinition, Connection, F extends FunctionSource | undefined, C extends readonly SourceConnection<SourcesOf<S>>[]> =
-  Connection & { readonly schema: S; readonly functions?: F } & SourceSettings<S, C>;
+  Connection & { readonly schema: S; readonly functions?: F;
+    /** Local named handlers default to interactive transactions. */
+    readonly execution?: "transaction" | (F extends StatementCatalogue ? "statement" : never);
+  } & SourceSettings<S, C>;
 
 export interface TransactionOptions { readonly retries?: number }
 export interface ConnectedDatabase<S extends SchemaDefinition> extends WriteDatabase<S> {

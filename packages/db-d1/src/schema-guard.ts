@@ -1,5 +1,5 @@
 import { DatabaseError } from "@hulla/db/internal/engine";
-import type { SQLiteBatchExecutor, SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
+import type { SQLiteBatchExecutor, SQLiteRecord, SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
 
 // Physical application table names start with _hulla_t. Reserve one revision row
 // for the layout so every operation can check it without sending the schema JSON.
@@ -11,39 +11,61 @@ export const installGuard = [
 ];
 export const schemaMismatch = () => new DatabaseError({ code: "schema_mismatch", message: "D1 schema differs from the application contract" });
 
-export function schemaGuard(storage: SQLiteBatchExecutor, epoch: string) {
+export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
   const predicate = `${generation}=CAST(? AS INTEGER)`;
-  const check = { sql: `SELECT 1 WHERE ${predicate}`, parameters: [epoch] };
-  // Violating the metadata ID check aborts D1's entire atomic batch. A matching
-  // generation inserts zero rows and never advances the application revision.
-  const assertWrite = { sql: `INSERT INTO _hulla_d1_meta(id, contract, revision) SELECT 0, '', 0 WHERE ${generation} IS NOT CAST(? AS INTEGER)`, parameters: [epoch] };
+  const inspect = { sql: `SELECT contract, CAST(${generation} AS TEXT) AS epoch FROM _hulla_d1_meta WHERE id=1` };
+  let epoch: string | undefined;
+  let verifying: Promise<void> | undefined;
+  function accept(meta: SQLiteRecord | undefined) {
+    if (meta?.contract !== contract || (epoch !== undefined && epoch !== meta.epoch)) throw schemaMismatch();
+    if (typeof meta.epoch !== "string") throw new Error("Run d1.initialize to install the D1 schema guard");
+    epoch = meta.epoch;
+  }
+  async function verify(initialize: boolean) {
+    let [meta] = await storage.execute(inspect.sql);
+    if (initialize && meta?.contract === contract && meta.epoch === null) {
+      await storage.batch(installGuard);
+      [meta] = await storage.execute(inspect.sql);
+    }
+    accept(meta);
+  }
+  async function ready(initialize = false) {
+    if (epoch === undefined) await (verifying ??= verify(initialize).finally(() => { verifying = undefined; }));
+    return { predicate, parameters: [epoch!] };
+  }
 
   async function checkedBatch(statements: readonly SQLiteStatement[], beforeDiagnostic?: () => void) {
     try { return await storage.batch(statements); }
     catch (error) {
-      // D1 may report a stale physical column or a constraint failure before it
-      // returns a result set. Preserve other failures, including transport errors.
+      // Preserve the driver error unless a contract change explains it.
       beforeDiagnostic?.();
       let current;
-      try { current = await storage.execute(check.sql, check.parameters); }
+      try { [current] = await storage.execute(inspect.sql); }
       catch { throw error; }
-      if (!current.length) throw schemaMismatch();
+      accept(current);
       throw error;
     }
   }
 
   return {
-    predicate, parameters: check.parameters,
+    ready, checkedBatch,
     async read(statement: SQLiteStatement) {
+      // A cold read checks the complete contract in the very same snapshot.
+      // Concurrent first reads must agree on the pinned schema generation.
+      const pinned = epoch;
+      const check = pinned === undefined ? inspect : { sql: `SELECT 1 WHERE ${predicate}`, parameters: [pinned] };
       const [current, rows] = await checkedBatch([check, statement]);
-      if (!current?.length) throw schemaMismatch();
+      if (pinned === undefined) accept(current?.[0]);
+      else if (!current?.length) throw schemaMismatch();
       if (!rows) throw new Error("Missing D1 query result");
       return rows;
     },
     async write(statements: readonly SQLiteStatement[]) {
-      const [, ...results] = await checkedBatch([assertWrite, ...statements]);
+      const { parameters } = await ready();
+      // An invalid metadata ID aborts the entire batch if a migration raced the write.
+      const assertion = { sql: `INSERT INTO _hulla_d1_meta(id, contract, revision) SELECT 0, '', 0 WHERE ${generation} IS NOT CAST(? AS INTEGER)`, parameters };
+      const [, ...results] = await checkedBatch([assertion, ...statements]);
       return results;
     },
-    checkedBatch,
   };
 }

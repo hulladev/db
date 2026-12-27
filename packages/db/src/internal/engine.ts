@@ -21,3 +21,5 @@ export { QueryOperation, MutationOperation, readonly as readonlyResult } from ".
 export { statementFunctions } from "../statement-functions.ts";
 export type { StatementCatalogue, StatementBindings } from "../statement-functions.ts";
 export type { RequestOperation } from "../database.ts";
+export { isWrite } from "../storage-operation.ts";
+export type { StorageOperation, ReadOperation, WriteOperation, Sort } from "../storage-operation.ts";

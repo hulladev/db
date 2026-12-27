@@ -9,6 +9,7 @@ mod admission;
 mod aggregate;
 pub use aggregate::{Aggregate, AggregateOp, AggregateQuery};
 pub use hulladb_schema::protocol::ApplicationError;
+mod compiler;
 mod concurrency;
 mod db;
 mod write_expression;

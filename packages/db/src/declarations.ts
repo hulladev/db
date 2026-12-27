@@ -28,12 +28,12 @@ export interface FunctionDefinition<K extends FunctionKind, I, O, C> extends Fun
 
 /** A synchronous builder return can run on a statement-only adapter. The
  * adapter also verifies ownership and the returned plan at runtime. */
-export type StatementDefinition = FunctionDefinition<FunctionKind, unknown, unknown, unknown> & {
-  readonly $types?: { readonly statement: true };
-};
+declare const statement: unique symbol;
+type StatementMarker = { readonly [statement]: true };
+export type StatementDefinition = FunctionDefinition<FunctionKind, unknown, unknown, unknown> & StatementMarker;
 type InferredDefinition<K extends FunctionKind, I, O, C> = FunctionDefinition<K, I, Awaited<O>, C> &
   ([O] extends [DatabaseOperation<unknown>]
-    ? [Extract<O, Promise<unknown>>] extends [never] ? StatementDefinition : {}
+    ? [Extract<O, Promise<unknown>>] extends [never] ? StatementMarker : {}
     : {});
 
 type Combine<A, B> = [A] extends [undefined] ? B : [B] extends [undefined] ? A : A & B;

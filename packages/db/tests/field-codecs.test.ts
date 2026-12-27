@@ -71,7 +71,7 @@ test("JSON conversions require explicit codecs and preserve strict shapes withou
   expect(invoked).toBe(false);
   const schema = defineSchema({ events: defineTable({ detail: field, numbers: v.json(v.array(v.string().codec({ encode: (value: bigint) => String(value), decode: value => BigInt(value) }))) }) });
   let filters: unknown;
-  const db = transactionDatabase(schema, false, async operation => { filters = operation.filters; return []; }) as WriteDatabase<typeof schema>;
+  const db = transactionDatabase(schema, false, async operation => { if (operation.method === "select") filters = operation.filters; return []; }) as WriteDatabase<typeof schema>;
   await db.select("events").where("numbers", "contains", 12n).where("detail.count", "=", 12n);
   expect(filters).toEqual([
     { kind: "compare", field: "numbers", operator: "contains", operand: { kind: "value", value: "12" } },

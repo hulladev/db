@@ -30,6 +30,10 @@ enum Command {
         #[serde(default)]
         development: bool,
     },
+    Execute {
+        mode: Mode,
+        operation: Value,
+    },
     Begin {
         mode: Mode,
     },
@@ -45,6 +49,11 @@ enum Command {
 enum Mode {
     Read,
     Write,
+}
+enum Reply {
+    Closed,
+    Transaction,
+    Statement(Vec<u8>),
 }
 struct Io {
     input: BufReader<Stdin>,
@@ -73,7 +82,7 @@ impl Io {
             .map(Some)
             .map_err(|_| Error::InvalidInput("invalid database protocol command".into()))
     }
-    async fn send(&mut self, value: Value) -> Result<(), Error> {
+    fn encode(&self, value: Value) -> Result<Vec<u8>, Error> {
         let mut bytes = serde_json::to_vec(&value).map_err(|_| Error::FunctionExecution)?;
         bytes.push(b'\n');
         if bytes.len() > self.frame_bytes {
@@ -81,8 +90,14 @@ impl Io {
                 "database result exceeds the transport budget".into(),
             ));
         }
+        Ok(bytes)
+    }
+    async fn send(&mut self, value: Value) -> Result<(), Error> {
+        self.flush(&self.encode(value)?).await
+    }
+    async fn flush(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.output
-            .write_all(&bytes)
+            .write_all(bytes)
             .await
             .map_err(|_| Error::FunctionExecution)?;
         self.output
@@ -236,10 +251,10 @@ async fn run() -> Result<(), Error> {
         }) else {
             return Ok(());
         };
-        let Command::Begin { mode } = command else {
-            return Err(Error::InvalidInput(
-                "begin is required outside a transaction".into(),
-            ));
+        let (mode, statement) = match command {
+            Command::Begin { mode } => (mode, None),
+            Command::Execute { mode, operation } => (mode, Some(operation)),
+            _ => return Err(Error::InvalidInput("expected begin or execute".into())),
         };
         let callback_io = io.clone();
         io.lock().await.operation = None;
@@ -249,6 +264,13 @@ async fn run() -> Result<(), Error> {
                     let mut io = callback_io.lock().await;
                     read.transaction_limits(limits.execution_ms).await?;
                     read.set_read_limits(limits.read_rows,limits.read_bytes)?;
+                    if let Some(operation) = statement {
+                        // Check the response budget while rollback is still possible.
+                        // Publish the prepared frame only after commit succeeds.
+                        let result = execute_direct_operation(operation, read, write.as_ref()).await?;
+                        let bytes = io.encode(json!({"type":"executed","result":result}))?;
+                        return Ok((Reply::Statement(bytes), true));
+                    }
                     io.send(json!({"type":"begun"})).await?;
                     let started = tokio::time::Instant::now();
                     let mut operations = 0usize;
@@ -284,10 +306,10 @@ async fn run() -> Result<(), Error> {
                                         if used.saturating_mul(5) >= maximum.saturating_mul(4) { eprintln!("[hulla/db] direct transaction: {name} {used}/{maximum}"); }
                                     }
                                 }
-                                return Ok((false, true));
+                                return Ok((Reply::Transaction, true));
                             },
-                            Some(Command::Rollback) => return Ok((false, false)),
-                            None => return Ok((true, false)),
+                            Some(Command::Rollback) => return Ok((Reply::Transaction, false)),
+                            None => return Ok((Reply::Closed, false)),
                             _ => {
                                 return Err(Error::InvalidInput(
                                     "unexpected transaction command".into(),
@@ -299,8 +321,14 @@ async fn run() -> Result<(), Error> {
             })
             .await;
         match result {
-            Ok((true, _)) => return Ok(()),
-            Ok((false, committed)) => io
+            Ok((Reply::Closed, _)) => return Ok(()),
+            Ok((Reply::Statement(bytes), _)) => io
+                .lock()
+                .await
+                .flush(&bytes)
+                .await
+                .map_err(|_| Error::CommitOutcomeUnknown)?,
+            Ok((Reply::Transaction, committed)) => io
                 .lock()
                 .await
                 .send(json!({"type":if committed { "committed" } else { "rolled_back" }}))

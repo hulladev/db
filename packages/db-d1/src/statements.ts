@@ -1,10 +1,10 @@
 import type { SchemaDefinition } from "@hulla/db";
-import { statementDatabase, type RequestOperation } from "@hulla/db/internal/engine";
-import type { SQLiteEngine, SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
+import { isWrite, statementDatabase, type RequestOperation } from "@hulla/db/internal/engine";
+import { executeRead, type SQLiteCompiler, type SQLiteStatement } from "@hulla/db-sqlite/internal/statements";
 import type { schemaGuard } from "./schema-guard.ts";
 
 export function statementsFor<S extends SchemaDefinition>(
-  schema: S, engine: SQLiteEngine, guard: ReturnType<typeof schemaGuard>,
+  schema: S, compiler: SQLiteCompiler, guard: ReturnType<typeof schemaGuard>,
 ) {
   const marker = "_hulla_d1_meta";
   const markers = "_hulla_d1_table_revisions";
@@ -17,18 +17,18 @@ export function statementsFor<S extends SchemaDefinition>(
       {
         sql: `INSERT INTO ${markers} (name, revision) SELECT keys.value, meta.revision FROM json_each(?) AS keys, ${marker} AS meta WHERE meta.id=1${condition}
           ON CONFLICT(name) DO UPDATE SET revision=excluded.revision`,
-        parameters: [JSON.stringify([...affected].map(name => engine.physical(engine.table(name))))],
+        parameters: [JSON.stringify([...affected].map(name => compiler.physical(compiler.table(name))))],
       },
     ];
   }
   const execute: RequestOperation = async (operation, validate) => {
-    if (operation.method !== "insert" && operation.method !== "update" && operation.method !== "delete") {
-      return engine.operation(operation);
+    if (!isWrite(operation)) {
+      return executeRead(compiler, operation, guard.read);
     }
-    const table = engine.table(operation.table as string);
-    const statement = engine.mutationStatement(table, operation);
+    const table = compiler.table(operation.table);
+    const statement = compiler.mutationStatement(table, operation);
     const affected = new Set<string>();
-    engine.markWritten(affected, table.name, operation.method === "delete");
+    compiler.markWritten(affected, table.name, operation.method === "delete");
     const revisions = invalidate(affected, true);
     if (operation.countOnly) {
       const [, count] = await guard.write([statement, { sql: "SELECT changes() AS count" }, ...revisions]);
@@ -36,11 +36,11 @@ export function statementsFor<S extends SchemaDefinition>(
       validate?.(value);
       return value;
     }
-    const projection = operation.projection as string[] | undefined;
-    const sql = `${statement.sql} RETURNING ${engine.fields(table, projection)}`;
-    const [result] = await guard.write([{ ...statement, sql }, ...revisions]);
+    const projection = operation.projection;
+    const returning = compiler.returningStatement(table, statement, projection);
+    const [result] = await guard.write([returning, ...revisions]);
     if (!result) throw new Error("Missing D1 write result");
-    const rows = result.map(row => engine.envelope(engine.decode(table, row, projection)));
+    const rows = result.map(row => compiler.envelope(compiler.decode(table, row, projection)));
     return operation.method === "insert" ? rows[0] : rows;
   };
   return { database: statementDatabase(schema, execute), execute, invalidate };

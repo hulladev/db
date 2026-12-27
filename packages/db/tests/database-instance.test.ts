@@ -389,11 +389,34 @@ test('a live SQLite query observes another instance’s commit and excludes its 
   }
 });
 
+test('statement mode rejects interactive handlers before a write and keeps observers current', async () => {
+  const interactive = schema.mutation(async ({ db }) => {
+    await db.insert('tasks', { title: 'must never commit' });
+  });
+  const db = sqlite.initialize({
+    schema, filename: ':memory:', functions: { ...tasks, interactive },
+    // @ts-expect-error Async handlers cannot use statement mode. Exercise untyped callers too.
+    execution: 'statement',
+  });
+  const observed = Promise.withResolvers<string>();
+  const stop = db.functions.list.subscribe(state => {
+    if (state.status === 'success' && state.data[0]) observed.resolve(state.data[0].title);
+  });
+  try {
+    await expect(Promise.resolve(db.functions.interactive())).rejects.toThrow('Return one statement');
+    expect(await db.functions.list()).toEqual([]);
+    await db.functions.create({ title: 'committed' });
+    expect(await observed.promise).toBe('committed');
+    await expect(Promise.resolve(db.insert('tasks', { title: 'rollback' }).expectRows(0))).rejects.toThrow();
+    expect((await db.functions.list()).map(row => row.title)).toEqual(['committed']);
+  } finally { stop(); await db.close(); }
+});
+
 const statementUrl = process.env.HULLADB_STATEMENT_TEST_URL;
 test(`single-statement declarations work on ${statementUrl ? 'PostgreSQL' : 'SQLite'}`, async () => {
   const db = statementUrl
-    ? postgres.initialize({ schema, url: statementUrl, namespace: 'statement_test_' + crypto.randomUUID().replaceAll('-', ''), functions: tasks })
-    : sqlite.initialize({ schema, filename: ':memory:', functions: tasks });
+    ? postgres.initialize({ schema, url: statementUrl, namespace: 'statement_test_' + crypto.randomUUID().replaceAll('-', ''), functions: tasks, execution: "statement" })
+    : sqlite.initialize({ schema, filename: ':memory:', functions: tasks, execution: "statement" });
   try {
     await db.ready();
     expect(await exercise(db.functions)).toEqual({

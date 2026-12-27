@@ -46,6 +46,12 @@ export default {
       if (await db.functions.restricted() !== 0) throw new Error("Unexpected initial rows");
       return Response.json(await db.functions.tasks.list());
     }
+    if (path === "/first-use") {
+      const db = await d1({ ...options, verify: "first-use" });
+      const first = await db.functions.tasks.list();
+      const second = await db.select("tasks");
+      return Response.json({ calls, first, second });
+    }
     const db = await d1(options);
     if (path === "/invalid") {
       const invalid = {
@@ -69,7 +75,7 @@ export default {
       for (const [name, handler] of Object.entries(invalid)) {
         const failed = await rejected(async () => {
           // Model an untyped caller. Some declarations fail registration and others fail invocation.
-          const bad = await d1({ schema, binding, functions: { run: handler as typeof restricted } });
+          const bad = await d1({ schema, binding, functions: { run: handler as unknown as typeof restricted } });
           await bad.functions.run();
         });
         if (failed) rejectedHandlers.push(name);

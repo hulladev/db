@@ -1,3 +1,5 @@
+import { assertStatement, executeStatement } from "./statement-functions.ts";
+import { isWrite } from "./storage-operation.ts";
 import { mapCatalogue } from "./function-catalogue.ts";
 import { openDatabase, sourceRuntime } from "@hulla/db/internal/connect";
 import { databaseConfiguration, type DatabaseConfiguration } from "./database-configuration.ts";
@@ -117,6 +119,15 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     };
     const execute = () => {
       assertOpen();
+      if (configuration.execution === "statement") {
+        return executeStatement(schema, definition, operation.input, null, (plan, validate) => {
+          assertOpen();
+          options.signal?.throwIfAborted();
+          const reads = new Set([plan.table]);
+          footprint = { reads, writes: new Set<string>() };
+          return executeStorageOperation(local!, plan, validate, writes => { footprint = { reads, writes }; });
+        });
+      }
       if (definition.kind === "query" && local!.readTransaction) return local!.readTransaction(run);
       return local!.transaction(tx => {
         if (definition.kind === "query") return run(Object.freeze({ select: tx.select.bind(tx) }));
@@ -182,6 +193,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     const selected = typeof functions === "function" ? await functions() : functions ?? {};
     assertOpen();
     catalogue = mapCatalogue(selected, identity, (value, path) => {
+      if (configuration.execution === "statement") assertStatement(value, path);
       const key = localNames.get(value) ?? path.join('.');
       if (definitions.has(key) && definitions.get(key) !== value) throw new TypeError(`Ambiguous function namespace: ${path.join('.')}`);
       definitions.set(key, value);
@@ -192,7 +204,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
         localBindings.set(value, callable);
       }
       return callable;
-    });
+    }, configuration.execution === "statement");
     return catalogue;
   })();
   async function openStorage(retrying = false) {
@@ -249,7 +261,7 @@ function createInstance<S extends SchemaDefinition, F extends FunctionSource | u
     const db = await getLocal();
     let tables: ReadonlySet<string> | undefined;
     const value = await executeStorageOperation(db, operation, validate, affected => { tables = affected; });
-    if (["insert", "update", "delete"].includes(operation.method as string)) changed(tables);
+    if (isWrite(operation)) changed(tables);
     return value;
   });
   result = {

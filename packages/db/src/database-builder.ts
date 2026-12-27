@@ -4,8 +4,8 @@ import type { CompiledConflict, RowExpectation } from "./write-expression.ts";
 import type { Page, PageOptions } from "./page.ts";
 import type { Predicate } from "./filters.ts";
 import type { AggregatePlan, GroupedAggregate } from "./aggregate.ts";
+import type { Sort as Order } from "./storage-operation.ts";
 type Filter = Predicate;
-type Order = { field: string; direction: "asc" | "desc" };
 type ParseFilter = (args: readonly unknown[]) => Filter[];
 type ParseProjection = (input: unknown) => readonly string[];
 

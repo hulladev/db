@@ -103,6 +103,33 @@ awaited result. The D1 binding executes a guarded statement or an explicit
 prepared batch. Choose an interactive adapter for a handler that needs to read,
 branch in JavaScript and write within one transaction.
 
+## From typed operations to storage
+
+The [builder](../packages/db/src/database.ts) encodes values and emits a [discriminated operation](../packages/db/src/storage-operation.ts). Every operation has a table and a method. For example, an update carries predicates and expressions, with a choice of returned columns or an affected-row count. Only the storage adapter receives this representation.
+
+```mermaid
+flowchart TD
+  A[Direct call or named handler] --> B[Typed operation]
+  B --> C[SQLite compiler]
+  C --> D[Embedded SQLite driver]
+  C --> E[D1 guarded batch]
+  B --> F[PostgreSQL native bridge]
+  F --> G[Rust compiler]
+  G --> H[PostgreSQL transaction]
+```
+
+The [SQLite compiler](../packages/db-sqlite/src/compiler.ts) shares parameter binding, projections and SQL generation across embedded storage and D1. The embedded executor owns connection setup, transaction serialization and multi-step conflict handling. The Worker owns the binding, schema generation checks, revision tracking and retry receipts.
+
+The [PostgreSQL compiler](../crates/hulladb_postgres/src/managed/compiler.rs) uses native parameter types and the existing scoped predicate and expression compilers. The Rust executor owns generated keys, access scope, transaction isolation, quotas and revisions. Aggregation and keyset pagination retain their specialized planners. A standalone operation without a JavaScript pre-commit check takes one request and response on a warm bridge. The bridge checks the encoded result size before commit, then sends it after commit. A lost write acknowledgement leaves the outcome unknown. Avoid automatic replay.
+
+### Choosing execution for local named handlers
+
+`execution: "transaction"` is the default for SQLite and PostgreSQL. Choose it for async handlers, extensions, output validation, multiple operations and decisions that require one snapshot. Explicit transactions remain available independently.
+
+Use `execution: "statement"` on a static catalogue of synchronous direct-return handlers. Supply input validators as usual. The runtime validates inputs before dispatch and rejects foreign builders or additional operation roots. The instance keeps subscriptions, invalidations and lifecycle management. Limits on interactive callbacks do not time out input validators in statement mode. Keep validation bounded and free of external side effects. Remote managed handlers keep their own authorization and transaction policy.
+
+On embedded SQLite, standalone reads and simple single inserts use SQLite's implicit transaction. Updates, deletes, conflict handling, bulk inserts and pre-commit checks retain explicit rollback. On D1, named handlers always follow the statement contract. `verify: "first-use"` combines the first ordinary selection and contract check in one batch. A write-first request still verifies before writing.
+
 ## Declarations and application instances
 
 Import `defineSchema`, `defineTable` and validators from `@hulla/db`. Declarations

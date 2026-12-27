@@ -175,7 +175,7 @@ test("an in-flight Worker cannot read, write, or recover receipts through a reor
   try {
     assert.match((await stream.read()).value, /"title":"original"/);
     const results = await (await call("/migrate")).json();
-    assert.deepEqual(results, Object.fromEntries(["write", "statement", "withReceipt", "replay", "emptyReceipt", "empty", "read", "live", "revision"].map(key => [key, "schema_mismatch"])));
+    assert.deepEqual(results, Object.fromEntries(["coldRead", "coldWrite", "write", "statement", "withReceipt", "replay", "emptyReceipt", "empty", "read", "live", "revision"].map(key => [key, "schema_mismatch"])));
     assert.equal((await stream.read()).value, "event: schema-mismatch\ndata: null\n\n");
     assert.equal((await stream.read()).done, true);
     assert.deepEqual(await (await call("/current")).json(), { rows: [{ sku: "a", title: "original", category: "game" }], revision: "2" });
@@ -187,6 +187,7 @@ test("named statements preserve direct D1 call counts and reject unsafe handlers
   const { call } = await setupWorker(t, "tests/named.ts");
   const json = async path => (await call(path)).json();
   assert.deepEqual(await json("/init"), []);
+  assert.deepEqual(await json("/first-use"), { calls: [2, 2], first: [], second: [] });
   const direct = await json("/direct");
   const named = await json("/named");
   assert.deepEqual(named, direct);

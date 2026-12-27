@@ -1,6 +1,7 @@
 import { replicaSources, type ClientStorage, type DatabaseIdentity, type CompiledTable, type QueuedMutation, type StoredSession, type StorageChange } from "@hulla/db/internal/engine";
 import type { SchemaDefinition } from "@hulla/db";
-import { SQLiteEngine, sqliteFailure } from "./engine.ts";
+import { sqliteFailure } from "./layout.ts";
+import { SQLiteEngine } from "./engine.ts";
 import type { SQLiteValue } from './driver.ts';
 
 type Atomic = <T>(handler: () => Promise<T>) => Promise<T>;

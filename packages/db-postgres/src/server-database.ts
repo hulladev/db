@@ -1,3 +1,4 @@
+import { isWrite, type StorageOperation } from "@hulla/db/internal/engine";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { resolveNativeExecutable } from "./native.ts";
@@ -98,7 +99,7 @@ class Bridge {
     if (this.#pending) throw failure("engine_protocol", "Concurrent engine command");
     const encoded = JSON.stringify(frame) + "\n";
     if (Buffer.byteLength(encoded) > this.maxFrame) throw failure("execution_limit", "Database request exceeds the transport budget");
-    this.#committing = frame.type === "commit" || (frame.type === "init" && frame.migration === true);
+    this.#committing = frame.type === "commit" || (frame.type === "execute" && frame.mode === "write") || (frame.type === "init" && frame.migration === true);
     const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => this.destroy(failure(this.#committing ? "commit_outcome_unknown" : "engine_timeout", "Database engine did not respond in time")), this.limits.executionMs + 1000);
       this.#pending = { resolve, reject, timer };
@@ -116,7 +117,7 @@ class Bridge {
       if (response.rolledBack !== true) this.destroy();
       throw error;
     }
-    if (response.type !== expected) { const error = this.protocolFailure("Unexpected database engine response"); this.destroy(); throw error; }
+    if (response.type !== expected || (expected === "executed" && !Object.hasOwn(response, "result"))) { const error = this.protocolFailure("Unexpected database engine response"); this.destroy(); throw error; }
     this.#committing = false;
     if (expected === "begun") this.inTransaction = true;
     if (expected === "committed" || expected === "rolled_back") this.inTransaction = false;
@@ -145,17 +146,17 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
     await session.exited;
     sessions.delete(session);
   }
-  async function begin(session: Bridge, writable: boolean) {
+  async function lease(session: Bridge, writable?: boolean) {
     const deadline = setTimeout(() => session.destroy(failure("transaction_timeout", "Database transaction exceeded its execution deadline")), limits.executionMs);
     try {
-      await session.command({ type: "begin", mode: writable ? "write" : "read" }, "begun");
+      if (writable !== undefined) await session.command({ type: "begin", mode: writable ? "write" : "read" }, "begun");
       return { session, deadline };
     } catch (error) {
       clearTimeout(deadline);
       throw error;
     }
   }
-  async function acquire(writable: boolean) {
+  async function acquire(writable?: boolean) {
     if (available > 0) available--;
     else {
       if (waiters.length >= maxWaiting) throw failure("capacity", "Database connection queue is full");
@@ -179,7 +180,7 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
         clearTimeout(session.idleTimer);
         if (!session.dead && Date.now() - session.idleSince < idleMilliseconds) {
           // BEGIN checks the connection and scope before any application work can run.
-          try { return await begin(session, writable); }
+          try { return await lease(session, writable); }
           catch { /* Retire the failed lease and try another before entering the callback. */ }
         }
         await retire(session);
@@ -188,7 +189,7 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
       session = new Bridge(limits); sessions.add(session);
       try {
         await session.command({ type: "init", url: config.url, namespace: config.namespace ?? "hulla", schema: descriptor, limits, development: process.env.NODE_ENV !== "production" }, "ready");
-        return await begin(session, writable);
+        return await lease(session, writable);
       } catch (error) { await retire(session); throw error; }
     } catch (error) { releasePermit(); throw error; }
   }
@@ -207,7 +208,7 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
     else await retire(session);
     releasePermit();
   }
-  async function execute<T>(writable: boolean, handler: (tx: WriteDatabase<S>, request: (operation: Record<string, unknown>, validate?: (result: unknown) => void) => Promise<unknown>) => T | PromiseLike<T>, scoped: boolean): Promise<T> {
+  async function execute<T>(writable: boolean, handler: (tx: WriteDatabase<S>, request: (operation: StorageOperation, validate?: (result: unknown) => void) => Promise<unknown>) => T | PromiseLike<T>, scoped: boolean): Promise<T> {
     assertRoot();
     const { session, deadline } = await acquire(writable);
     let active = true, pending = 0, sequence = 0;
@@ -215,7 +216,7 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
     let tail: Promise<unknown> = Promise.resolve();
     let statementError: unknown;
     let statementFailed = false;
-    const request = (operation: Record<string, unknown>, validate?: (result: unknown) => void): Promise<unknown> => {
+    const request = (operation: StorageOperation, validate?: (result: unknown) => void): Promise<unknown> => {
       if (!active || closed) return Promise.reject(failure("transaction_closed", "Transaction handle is no longer active"));
       if (scoped && transactionScope.getStore() !== token) return Promise.reject(failure("transaction_scope", "Use the transaction handle only inside its callback"));
       if (pending >= maxWaiting) {
@@ -268,8 +269,18 @@ export function createDatabase<S extends SchemaDefinition>(schema: S, connection
       throw error;
     } finally { clearTimeout(deadline); active = false; await release(session); }
   }
-  const request: StorageExecution = (operation, validate) =>
-    execute(!["select", "paginate", "aggregate"].includes(operation.method as string), (_tx, request) => request(operation, validate), false);
+  const request: StorageExecution = async (operation, validate) => {
+    // JavaScript pre-commit checks require the interactive protocol. All other
+    // standalone operations can finish in one exchange with the native bridge.
+    if (validate) return execute(isWrite(operation), (_tx, request) => request(operation, validate), false);
+    assertRoot();
+    const { session, deadline } = await acquire();
+    try {
+      const mode = isWrite(operation) ? "write" : "read";
+      const response = await session.command({ type: "execute", mode, operation }, "executed");
+      return response.result;
+    } finally { clearTimeout(deadline); await release(session); }
+  };
   const root = transactionDatabase(schema, true, request) as WriteDatabase<S>;
   const database = Object.freeze({
     ...root,
