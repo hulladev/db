@@ -1,5 +1,14 @@
 # @hulla/db-svelte
 
+## 0.6.0
+
+### Patch Changes
+
+- Updated dependencies [702ef4e]
+- Updated dependencies [8a2f0a6]
+- Updated dependencies [75ac6b9]
+  - @hulla/db@0.6.0
+
 ## 0.5.0
 
 ### Patch Changes
