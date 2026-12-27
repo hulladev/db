@@ -60,6 +60,15 @@ export async function capabilities(binding: D1Database) {
   const conflict = schema.mutation(({ db }) => db.insert("notes", { title: "one" }).onConflict(({ on }) => on("id").skip()));
   const page = schema.query(({ db }) => db.select("notes").paginate({ limit: 3 }));
   const grouped = schema.query(({ db }) => db.select("notes").groupBy("title").aggregate(a => ({ n: a.count() })).limit(2));
+  const pattern = schema.query(({ db }) => db.select("notes").where("title", "like", "a%").orderBy("title").limit(5));
+  // @ts-expect-error Use startsWith for a literal prefix in this engine.
+  await d1({ schema, binding, functions: { pattern } });
+  const prices = defineSchema({ games: defineTable({ cost: v.int64(), score: v.number() }) });
+  const average = prices.query(({ db }) => db.select("games").aggregate(a => ({ mean: a.avg("cost") })));
+  // @ts-expect-error Exact integer averages need a decimal-capable engine.
+  await d1({ schema: prices, binding, functions: { average } });
+  const rating = prices.query(({ db }) => db.select("games").aggregate(a => ({ mean: a.avg("score") })));
+  await d1({ schema: prices, binding, functions: { rating } });
   // @ts-expect-error Limits require interactive execution.
   await d1({ schema, binding, functions: { limited } });
   // @ts-expect-error Context extensions require interactive execution.

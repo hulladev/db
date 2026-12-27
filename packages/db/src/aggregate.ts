@@ -4,31 +4,33 @@ import { fieldPath, type FieldReference } from "./fields.ts";
 import { predicateParser, type Expressions, type Predicate } from "./filters.ts";
 
 const aggregateValue = Symbol("Hulla aggregate value");
-export interface AggregateValue<V, Decimal extends boolean = false> {
-  readonly [aggregateValue]: { readonly value: V; readonly decimal: Decimal };
+export interface AggregateValue<V, Decimal extends boolean = false, Engine extends string = never> {
+  readonly [aggregateValue]: { readonly value: V; readonly decimal: Decimal; readonly engine: Engine };
 }
 type Keys<R, V> = { [K in Extract<keyof R, string>]: NonNullable<R[K]> extends V ? K : never }[Extract<keyof R, string>];
 type AggregateField<R, V, T extends string> = Keys<R, V> | { [K in Keys<R, V>]: FieldReference<R[K], T> }[Keys<R, V>];
 type Value<R, F> = F extends FieldReference<unknown, string, infer V> ? V : F extends keyof R ? R[F] : never;
 type Average<V> = V extends bigint ? string : V extends number ? number : never;
 type BaseField<R, B, V, T extends string> = AggregateField<B, V, T> | { [K in Keys<B, V> & keyof R]: FieldReference<R[K], T, B[K]> }[Keys<B, V> & keyof R];
-export interface Aggregates<R, T extends string = string, B = R> {
+export interface Aggregates<R, T extends string = string, B = R, I = unknown> {
   count(): AggregateValue<number>;
   sum<F extends BaseField<R, B, number | bigint, T>>(field: F): AggregateValue<NonNullable<Value<B, F>> | null>;
-  avg<F extends BaseField<R, B, number | bigint, T>>(field: F): AggregateValue<Average<Value<B, F>> | null, Extract<Value<B, F>, bigint> extends never ? false : true>;
+  avg<F extends BaseField<R, B, number | bigint, T>>(field: F): AggregateValue<Average<Value<B, F>> | null, Extract<Value<B, F>, bigint> extends never ? false : true,
+    F extends keyof I ? NonNullable<I[F]> extends { scalar: "int64" } ? "integerAverage" : never : never>;
   min<F extends BaseField<R, B, string | number | bigint | Date, T>>(field: F): AggregateValue<NonNullable<Value<B, F>> | null>;
   max<F extends BaseField<R, B, string | number | bigint | Date, T>>(field: F): AggregateValue<NonNullable<Value<B, F>> | null>;
 }
-export type AggregateSelection = Record<string, AggregateValue<unknown, boolean>>;
-export type AggregateResult<A extends AggregateSelection> = { [K in keyof A]: A[K] extends AggregateValue<infer V, boolean> ? V : never };
-type DecimalKeys<A extends AggregateSelection> = { [K in keyof A]: A[K] extends AggregateValue<unknown, true> ? K : never }[keyof A];
+export type AggregateSelection = Record<string, AggregateValue<unknown, boolean, string>>;
+export type AggregateRequirement<A extends AggregateSelection> = A[keyof A][typeof aggregateValue]["engine"];
+export type AggregateResult<A extends AggregateSelection> = { [K in keyof A]: A[K] extends AggregateValue<infer V, boolean, string> ? V : never };
+type DecimalKeys<A extends AggregateSelection> = { [K in keyof A]: A[K] extends AggregateValue<unknown, true, string> ? K : never }[keyof A];
 type TextHelpers = "contains" | "startsWith" | "endsWith" | "like" | "ilike";
 type HavingExpressions<R, T extends string, N extends keyof R, B = R> =
   Omit<Expressions<R, T, B>, TextHelpers> & Pick<Expressions<Omit<R, N>, T, Omit<B, N>>, TextHelpers>;
-export interface GroupedAggregate<R, T extends string = string, N extends keyof R = never, B = R> extends DatabaseOperation<R[]>, Requires<"postgres"> {
+export interface GroupedAggregate<R, T extends string = string, N extends keyof R = never, B = R> extends DatabaseOperation<R[]>, Requires<"grouping"> {
   having(predicate: (expressions: HavingExpressions<R, T, N, B>) => Predicate): GroupedAggregate<R, T, N, B>;
   orderBy(field: Extract<keyof R, string>, direction?: "asc" | "desc"): GroupedAggregate<R, T, N, B>;
-  limit(count: number): DatabaseOperation<R[]> & Requires<"postgres">;
+  limit(count: number): DatabaseOperation<R[]> & Requires<"grouping">;
 }
 export interface GroupedQuery<R, G extends keyof R, T extends string = string, B = R> {
   aggregate<A extends AggregateSelection>(

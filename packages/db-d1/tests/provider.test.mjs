@@ -191,7 +191,9 @@ test("named statements preserve direct D1 call counts and reject unsafe handlers
   assert.deepEqual(await json("/cold-live"), { calls: [2], rows: [] });
   assert.deepEqual(await json("/cold-revision"), { calls: [1], revision: "0" });
   assert.deepEqual(await json("/batch"), {
-    calls: [4], foreign: true, duplicate: true, unsupported: true, results: [[], { total: 0 }, null],
+    calls: [4], foreign: true, duplicate: true,
+    unsupported: "Pattern matching is unavailable in this engine. Use contains, startsWith or endsWith for literal text.",
+    results: [[], { total: 0 }, null],
   });
   const direct = await json("/direct");
   const named = await json("/named");
@@ -219,7 +221,15 @@ test("named D1 batches use one call and preserve revisions on rollback and misse
   assert.equal(mixedCalls.length, 1);
   assert.deepEqual(result, {
     received: [{ sku: "a" }, 1, [{ tag: "sold" }], { version: 2 }, 0],
-    failed: true, unchanged: true, missed: [0, []],
+    before: "1", advanced: "2", counts: [1, 0, 1, 0], failed: true, unchanged: true, missed: [0, []],
     inspected: [[{ sku: "a", tag: "sold" }], { total: 1 }], calls: [3],
+  });
+});
+
+test("mapped inserts share one revision and unsafe arithmetic rolls back the entire batch", async t => {
+  const { call } = await setupWorker(t, "tests/named.ts");
+  const rows = [{ sku: "a" }, { sku: "b" }, { sku: "c" }];
+  assert.deepEqual(await (await call("/inserts")).json(), {
+    inserts: [6], inserted: rows, overflow: true, rows, revision: "1",
   });
 });

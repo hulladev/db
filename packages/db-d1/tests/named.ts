@@ -40,6 +40,19 @@ export default {
         return env.DB.batch(items.map(item => item.statement));
       },
     };
+    if (path === "/inserts") {
+      const inventoryDb = await d1.initialize({ schema: inventory, binding });
+      calls.length = 0;
+      const inserted = await inventoryDb.batch(q => ["a", "b", "c"].map(sku =>
+        q.insert("stock", { sku, tag: null, version: Number.MAX_SAFE_INTEGER }).returning(["sku"])));
+      const inserts = calls.splice(0);
+      const overflow = await rejected(() => inventoryDb.batch(q => [
+        q.delete("stock").where({ sku: "c" }),
+        q.update("stock", row => ({ version: row.version.add(1) })).where({ sku: "a" }).affectedRows(),
+      ]));
+      const rows = await inventoryDb.select("stock", ["sku"]).orderBy("sku");
+      return Response.json({ inserts, inserted, overflow, rows, revision: await inventoryDb.revision() });
+    }
     if (path === "/ordered") {
       const inventoryDb = await d1.initialize({ schema: inventory, binding, functions: batches });
       calls.length = 0;
@@ -47,14 +60,19 @@ export default {
       const mixedCalls = calls.splice(0);
       const before = await inventoryDb.revision();
       const failed = await rejected(() => inventoryDb.functions.duplicate());
+      const dynamic = (keys: string[]) => inventoryDb.batch(q => keys.map(sku =>
+        q.update("stock", row => ({ version: row.version.add(1) })).where({ sku }).affectedRows()));
+      const counts = await dynamic(["a", "missing", "a", "missing"]);
+      const advanced = await inventoryDb.revision();
       const missed = await inventoryDb.batch(q => [
         q.update("stock", { tag: null }).where({ version: 1 }).affectedRows(),
         q.delete("stock").where({ sku: "b" }).returning(["sku"]),
       ]);
-      const unchanged = before === await inventoryDb.revision();
+      const unchanged = advanced === await inventoryDb.revision();
       calls.length = 0;
       const inspected = await inventoryDb.functions.inspect();
-      return Response.json({ received, mixedCalls, failed, unchanged, missed, inspected, calls });
+      await dynamic([]);
+      return Response.json({ received, mixedCalls, before, counts, advanced, failed, unchanged, missed, inspected, calls });
     }
     if (path === "/stock") {
       const inventoryDb = await d1.initialize({ schema: inventory, binding, functions: stock });
@@ -88,9 +106,13 @@ export default {
         const insert = q.insert("tasks", { title: "twice" });
         return [insert, insert];
       }));
-      const unsupported = await rejected(() => db.batch(q => [
-        q.insert("tasks", { title: "never" }), q.select("tasks").where("title", "like", "%"),
-      ]));
+      let unsupported;
+      try {
+        // @ts-expect-error Untyped callers must also fail before any write.
+        await db.batch(q => [
+          q.insert("tasks", { title: "never" }), q.select("tasks").where("title", "like", "%"),
+        ]);
+      } catch (error) { unsupported = (error as Error).message; }
       const results = await db.batch(q => {
         const tasks = q.select("tasks");
         return [tasks.limit(5), tasks.aggregate(a => ({ total: a.count() })), tasks.where({ title: "missing" }).unique()];

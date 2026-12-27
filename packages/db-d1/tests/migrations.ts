@@ -15,10 +15,10 @@ const next = defineSchema({
 export default {
   async fetch(request: Request, env: { DB: D1Database }) {
     const path = new URL(request.url).pathname;
-    if (path === "/initial") return new Response(d1.migration(old));
-    if (path === "/upgrade") return new Response(d1.migration(next, old));
+    if (path === "/initial") return new Response(await d1.migration(old));
+    if (path === "/upgrade") return new Response(await d1.migration(next, old));
     if (path === "/destructive") {
-      try { d1.migration(old, next); }
+      try { await d1.migration(old, next); }
       catch { return new Response(null, { status: 409 }); }
       return new Response(null);
     }

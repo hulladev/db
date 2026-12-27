@@ -91,7 +91,7 @@ async function open<S extends SchemaDefinition, P extends Prepared, const F exte
       if (!await exists()) throw error;
     }
   }
-  const guard = schemaGuard(storage, compiler.contract);
+  const guard = schemaGuard(storage, schema, compiler.contract);
   if (initialize || verify === "open") await guard.ready(initialize);
   // Bind a receipt to logical field names and wire values, which survive physical column renames.
   type Command = { table: CompiledTable; statement: SQLiteStatement; method: string; fields: (string | undefined)[] };

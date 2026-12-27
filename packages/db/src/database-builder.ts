@@ -30,6 +30,7 @@ class Operation<T> implements DatabaseOperation<T> {
   }
   async #execute(): Promise<T> {
     const { operation, decode, check } = this.#plan();
+    if (operation.method === "batch" && !operation.operations.length) return decode([]);
     if (operation.method === "insert" && Array.isArray(operation.values) && !operation.values.length && !check) return decode([]);
     return decode(await this.#execution.request(operation, check));
   }
@@ -37,16 +38,16 @@ class Operation<T> implements DatabaseOperation<T> {
     if (!(result instanceof Operation) || result.#execution.scope !== scope || scope.roots !== 1 || scope.attempted) {
       // An accidental async handler may still reject when it awaits its inert plan.
       if (result instanceof Promise) void result.catch(() => {});
-      throw new TypeError("Return one statement directly from the supplied database without awaiting it");
+      throw new TypeError("Return one statement or batch directly from the supplied database without awaiting it");
     }
     return result.#execute();
   }
   static batch(scope: StatementScope, plans: unknown, execution: Execution): DatabaseOperation<unknown[]> {
     const batch = Array.isArray(plans) ? Array.from(plans) : [];
-    if (!batch.length || scope.attempted || new Set(batch).size !== batch.length
+    if (!Array.isArray(plans) || scope.attempted || new Set(batch).size !== batch.length
       || !batch.every(plan => plan instanceof Operation && plan.#execution.scope === scope)) {
       for (const item of [plans, ...batch]) if (item instanceof Promise) void item.catch(() => {});
-      throw new TypeError("Return distinct operations from the supplied batch database");
+      throw new TypeError("Return an array of distinct operations built with the supplied batch callback parameter");
     }
     const operations: StorageOperation[] = [];
     const decoders = batch.map((item: Operation<unknown>) => {
@@ -54,7 +55,7 @@ class Operation<T> implements DatabaseOperation<T> {
       if (check || operation.method === "batch" || operation.method === "paginate"
         || (operation.method === "aggregate" && operation.groupBy.length)
         || (operation.method === "insert" && (operation.conflict || Array.isArray(operation.values)))) {
-        throw new TypeError("Expected a portable single statement in a batch");
+        throw new TypeError("This operation is unavailable in batch mode. Return individual table statements or use an interactive transaction.");
       }
       operations.push(operation);
       return decode;

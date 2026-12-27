@@ -20,7 +20,7 @@ type Definition = FunctionDefinition<"query" | "mutation", unknown, unknown, unk
 
 export function assertStatement(definition: Definition, path: string[]) {
   if (definition.stages.length || definition.output || definition.replica || definition.limits) {
-    throw new TypeError(`Unsupported statement options on ${path.join(".")}`);
+    throw new TypeError(`Handler options on ${path.join(".")} are unavailable in statement mode. Use a synchronous handler with optional input validation or switch to transaction mode.`);
   }
 }
 

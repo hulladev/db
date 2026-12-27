@@ -1,3 +1,4 @@
+import { statementDiagnostics } from "@hulla/db/internal/engine";
 import type { CompiledTable, Predicate, ReadOperation, SchemaDefinition, Sort, WriteExpression, WriteOperation } from "@hulla/db/internal/engine";
 import { SQLiteLayout, quote, sqliteFailure, type StoredRow } from "./layout.ts";
 import type { SQLiteStatement, SQLiteValue } from "./driver.ts";
@@ -20,15 +21,15 @@ export class SQLiteCompiler extends SQLiteLayout {
     const path = typeof predicate.field === "string" ? [predicate.field] : predicate.field;
     const name = path[0]!;
     if (path.length !== 1 || predicate.transform)
-      throw sqliteFailure("unsupported_query", "SQLite JSON predicates are not supported yet");
+      throw sqliteFailure("unsupported_query", "JSON filters are unavailable in this engine. Store searchable values in scalar columns.");
     const column = this.column(table, name);
     let operator = predicate.operator;
     if (operator === "is" || operator === "is not") return `${column} ${operator.toUpperCase()} NULL`;
     if (operator === "exists") return predicate.operand.kind === "value" && predicate.operand.value === true ? "1" : "0";
-    if (table.fields[name]!.scalar === "json") throw sqliteFailure("unsupported_query", "SQLite JSON predicates are not supported yet");
+    if (table.fields[name]!.scalar === "json") throw sqliteFailure("unsupported_query", "JSON filters are unavailable in this engine. Store searchable values in scalar columns.");
     if (predicate.operand.kind === "field") {
       const other = typeof predicate.operand.field === "string" ? [predicate.operand.field] : predicate.operand.field;
-      if (other.length !== 1 || predicate.operand.transform) throw sqliteFailure("unsupported_query", "SQLite JSON predicates are not supported yet");
+      if (other.length !== 1 || predicate.operand.transform) throw sqliteFailure("unsupported_query", "JSON filters are unavailable in this engine. Store searchable values in scalar columns.");
       return `${column} ${operator} ${this.column(table, other[0]!)}`;
     }
     const value = predicate.operand.value;
@@ -48,10 +49,10 @@ export class SQLiteCompiler extends SQLiteLayout {
     if (["contains", "startsWith", "endsWith", "like", "ilike"].includes(operator)) {
       if (operator === "like" || operator === "ilike") {
         // SQLite LIKE is ASCII-insensitive by default. Require a deliberate supported operation.
-        throw sqliteFailure("unsupported_query", "SQLite pattern matching is not supported; use literal text predicates");
+        throw sqliteFailure("unsupported_query", statementDiagnostics.pattern);
       }
       const text = String(value), expression = column;
-      if (predicate.caseSensitive === false) throw sqliteFailure("unsupported_query", "SQLite Unicode-insensitive text matching requires a platform extension and is not supported");
+      if (predicate.caseSensitive === false) throw sqliteFailure("unsupported_query", "Case-insensitive matching is unavailable in this engine. Query a normalized text column instead.");
       parameters.push(text);
       const comparison = operator === "contains" ? `instr(${expression}, ?) > 0` : operator === "startsWith" ? `substr(${expression}, 1, length(?)) = ${bindText(text, parameters)}` : `substr(${expression}, length(${expression}) - length(?) + 1) = ${bindText(text, parameters)}`;
       return negated ? `(NOT (${comparison}))` : `(${comparison})`;
@@ -138,13 +139,13 @@ export class SQLiteCompiler extends SQLiteLayout {
 
   readStatement(table: CompiledTable, operation: ReadOperation): SQLiteStatement {
     if (operation.method === "select") return this.selectStatement(table, operation.filters, operation.order, operation.limit, operation.offset, operation.projection);
-    if (operation.method === "paginate") throw sqliteFailure("unsupported_query", "SQLite pagination is not supported yet; use an explicit key boundary and limit");
+    if (operation.method === "paginate") throw sqliteFailure("unsupported_query", statementDiagnostics.pagination);
     const { filters, groupBy: groups, aggregates, having } = operation;
-    if (groups.length || having.length) throw sqliteFailure("unsupported_query", "SQLite grouped aggregates are not supported yet");
+    if (groups.length || having.length) throw sqliteFailure("unsupported_query", statementDiagnostics.grouping);
     const columns = Object.entries(aggregates).map(([alias, item]) => {
       if (item.op === "count") return `count(*) AS ${quote(alias)}`;
       const field = table.fields[item.field!]!;
-      if (field.scalar === "int64" && item.op === "avg") throw sqliteFailure("unsupported_query", "SQLite cannot preserve decimal int64 averages");
+      if (field.scalar === "int64" && item.op === "avg") throw sqliteFailure("unsupported_query", statementDiagnostics.integerAverage);
       const expression = `${item.op}(${this.column(table, item.field!)})`;
       return `${field.scalar === "int64" ? `CAST(${expression} AS TEXT)` : expression} AS ${quote(alias)}`;
     });

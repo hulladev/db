@@ -11,24 +11,51 @@ export const installGuard = [
 ];
 export const schemaMismatch = () => new DatabaseError({ code: "schema_mismatch", message: "D1 schema differs from the application contract" });
 
-export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
+// Cache the digest of immutable application metadata only. Every binding still
+// verifies its own installed generation in the same snapshot as its first read.
+const fingerprints = new WeakMap<object, string>();
+export async function fingerprint(schema: object, contract: string) {
+  const cached = fingerprints.get(schema);
+  if (cached) return cached;
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(contract));
+  const digest = "$schema:" + Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2, "0")).join("");
+  fingerprints.set(schema, digest);
+  return digest;
+}
+
+export function recordFingerprint(key: string, contract: string): SQLiteStatement[] {
+  return [
+    { sql: `DELETE FROM ${revisions} WHERE name GLOB '$schema:*' AND revision <> ${generation}` },
+    { sql: `INSERT OR REPLACE INTO ${revisions}(name, revision) SELECT ?, ${generation} FROM _hulla_d1_meta WHERE id=1 AND contract=?`, parameters: [key, contract] },
+  ];
+}
+
+export function schemaGuard(storage: SQLiteBatchExecutor, schema: object, contract: string) {
   const predicate = `${generation}=CAST(? AS INTEGER)`;
-  const contractFields = `contract, CAST(${generation} AS TEXT) AS epoch`;
-  const inspect = { sql: `SELECT ${contractFields} FROM _hulla_d1_meta WHERE id=1` };
+  // A changed contract advances $schema, making any previous fingerprint stale.
+  // Older installations can still verify the exact contract until provisioned.
+  const contractFields = `CASE WHEN (SELECT revision FROM ${revisions} WHERE name=?)=${generation}
+    THEN NULL ELSE contract END AS contract, CAST(${generation} AS TEXT) AS epoch`;
+  const inspect = async () => ({ sql: `SELECT ${contractFields} FROM _hulla_d1_meta WHERE id=1`, parameters: [await fingerprint(schema, contract)] });
+  const inspectFull = () => storage.execute(`SELECT contract, CAST(${generation} AS TEXT) AS epoch FROM _hulla_d1_meta WHERE id=1`);
   let epoch: string | undefined;
   let verifying: Promise<void> | undefined;
   function accept(meta: SQLiteRecord | undefined) {
-    if (meta?.contract !== contract || (epoch !== undefined && epoch !== meta.epoch)) throw schemaMismatch();
+    if ((meta?.contract !== null && meta?.contract !== contract) || (epoch !== undefined && epoch !== meta.epoch)) throw schemaMismatch();
     if (typeof meta.epoch !== "string") throw new Error("Run d1.initialize to install the D1 schema guard");
     epoch = meta.epoch;
   }
   async function verify(initialize: boolean) {
-    let [meta] = await storage.execute(inspect.sql);
+    const check = await inspect();
+    let [meta] = await storage.execute(check.sql, check.parameters);
     if (initialize && meta?.contract === contract && meta.epoch === null) {
       await storage.batch(installGuard);
-      [meta] = await storage.execute(inspect.sql);
+      [meta] = await inspectFull();
     }
     accept(meta);
+    if (initialize && meta?.contract === contract) {
+      await storage.batch(recordFingerprint(check.parameters[0]!, contract));
+    }
   }
   async function ready(initialize = false) {
     if (epoch === undefined) await (verifying ??= verify(initialize).finally(() => { verifying = undefined; }));
@@ -41,7 +68,7 @@ export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
       // Preserve the driver error unless a contract change explains it.
       beforeDiagnostic?.();
       let current;
-      try { [current] = await storage.execute(inspect.sql); }
+      try { [current] = await inspectFull(); }
       catch { throw error; }
       accept(current);
       throw error;
@@ -53,10 +80,10 @@ export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
   async function head(includeTables: boolean, selection?: SQLiteStatement, beforeDiagnostic?: () => void) {
     const pinned = epoch;
     const tables = includeTables
-      ? `, (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${revisions}) AS tables` : "";
+      ? `, (SELECT json_group_object(name, CAST(revision AS TEXT)) FROM ${revisions} WHERE name NOT GLOB '$schema*') AS tables` : "";
     const fields = `CAST(revision AS TEXT) AS revision${tables}`;
     const statement = pinned === undefined
-      ? { sql: `SELECT ${fields}, ${contractFields} FROM _hulla_d1_meta WHERE id=1`, parameters: [] }
+      ? { sql: `SELECT ${fields}, ${contractFields} FROM _hulla_d1_meta WHERE id=1`, parameters: [await fingerprint(schema, contract)] }
       : { sql: `SELECT ${fields} FROM _hulla_d1_meta WHERE id=1 AND ${predicate}`, parameters: [pinned] };
     const [metadata, rows] = selection
       ? await checkedBatch([statement, selection], beforeDiagnostic)
@@ -71,7 +98,7 @@ export function schemaGuard(storage: SQLiteBatchExecutor, contract: string) {
     // A cold read checks the complete contract in the very same snapshot.
     // Concurrent first reads must agree on the pinned schema generation.
     const pinned = epoch;
-    const check = pinned === undefined ? inspect : { sql: `SELECT 1 WHERE ${predicate}`, parameters: [pinned] };
+    const check = pinned === undefined ? await inspect() : { sql: `SELECT 1 WHERE ${predicate}`, parameters: [pinned] };
     const [current, ...rows] = await checkedBatch([check, ...statements]);
     if (pinned === undefined) accept(current?.[0]);
     else if (!current?.length) throw schemaMismatch();

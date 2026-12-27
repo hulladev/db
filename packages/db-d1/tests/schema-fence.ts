@@ -32,7 +32,7 @@ export default {
     });
     const setTitle = old.prepare.update("items", "a", { title: "updated" });
     const seed = old.prepare.insert("items", { sku: "a", title: "original", category: "game" });
-    const sql = d1.migration(after, before);
+    const sql = await d1.migration(after, before);
     await env.DB.batch(sql.trimEnd().split("\n").map(line => env.DB.prepare(line)));
     return Response.json({
       open: await outcome(() => d1({ schema: before, binding: env.DB, verify: "open" })),

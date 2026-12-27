@@ -457,6 +457,11 @@ for (const execution of ["statement", "transaction"] as const) {
       expect(await db.functions.receive()).toEqual([{ sku: "a" }, 1, [{ tag: "sold" }], { version: 2 }, 0]);
       await expect(Promise.resolve(db.functions.duplicate())).rejects.toThrow();
       expect(await db.functions.inspect()).toEqual([[{ sku: "a", tag: "sold" }], { total: 1 }]);
+      const keys: string[] = [];
+      const removeKeys = () => db.batch(q => keys.map(sku => q.delete("stock").where({ sku }).affectedRows()));
+      expect(await removeKeys()).toEqual([]);
+      keys.push("missing", "other");
+      expect(await removeKeys()).toEqual([0, 0]);
       const remove = db.batch(q => [q.delete("stock").where(true).affectedRows(), q.select("stock")]);
       expect(await remove).toEqual([1, []]);
       expect(await remove).toEqual([1, []]);
@@ -465,6 +470,10 @@ for (const execution of ["statement", "transaction"] as const) {
         throw new Error("cancel");
       })).rejects.toThrow("cancel");
       expect(await db.select("stock")).toEqual([]);
+      await db.insert("stock", { sku: "edge", version: Number.MAX_SAFE_INTEGER, tag: null });
+      await expect(Promise.resolve(db.update("stock", row => ({ version: row.version.add(1) }))
+        .where({ sku: "edge" }).affectedRows())).rejects.toThrow();
+      expect((await db.select("stock").unique())?.version).toBe(Number.MAX_SAFE_INTEGER);
     } finally { await db.close(); }
   });
 }

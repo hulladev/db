@@ -14,7 +14,7 @@ import { writeCompiler, rowExpectation, type RowExpectation, type ConflictSelect
 export type { RowExpectation, ConflictSelector, ConflictPolicy, ConflictTargets, UpdateInput, WriteReferences, WriteReference, WriteValue, WritePatch } from "./write-expression.ts";
 import { batchOperation, type Plan, insertion, selection, write, type StatementScope } from "./database-builder.ts";
 import { parseProjection, type Projection, type Projected, type ValidProjection } from "./projection.ts";
-import { aggregatePlan, type Aggregates, type AggregateSelection, type AggregateResult, type GroupedQuery, type GroupKey } from "./aggregate.ts";
+import { aggregatePlan, type Aggregates, type AggregateSelection, type AggregateRequirement, type AggregateResult, type GroupedQuery, type GroupKey } from "./aggregate.ts";
 export type { Aggregates, AggregateValue, AggregateResult, GroupedQuery, GroupedAggregate } from "./aggregate.ts";
 
 type Tables<S extends SchemaDefinition> = Extract<keyof S["tables"], string>;
@@ -49,7 +49,7 @@ type Operand<V, O, T extends string> =
   : O extends "=" | "!=" ? Exclude<V, undefined> | null | FieldReference<V | null, T>
   : NonNullable<V> | FieldReference<V | null, T>;
 
-export interface Where<R, Result, T extends string = string, B = R> {
+export interface Where<R, Result, T extends string = string, B = R, Pattern = Result> {
   where(filter: Partial<{ [P in Paths<B>]: Exclude<FieldValue<R, P>, undefined> | null }> | true | ((expressions: Expressions<R, T, B>) => Predicate)): Result;
   where(field: Field<R, T, B>, operator: "exists" | "not exists"): Result;
   where<F extends Field<R, T, B>, O extends Operator<F extends FieldReference<unknown, string, infer V> ? V : FieldValue<B, NoInfer<F>>>>(
@@ -57,15 +57,16 @@ export interface Where<R, Result, T extends string = string, B = R> {
     operator: O,
     value: Operand<FieldValue<R, NoInfer<F>>, NoInfer<O>, T>,
     options?: O extends LiteralTextOperator ? NonNullable<F extends FieldReference<unknown, string, infer V> ? V : FieldValue<B,F>> extends string ? { caseSensitive?: boolean } : never : never,
-  ): Result;
+  ): O extends "like" | "ilike" | "not like" | "not ilike" ? Pattern : Result;
 }
-export interface SelectQuery<R, T extends string = string, O = R, B = R>
-  extends DatabaseOperation<O[]>, Where<R, SelectQuery<R, T, O, B>, T, B> {
-  orderBy(field: Field<R, T, B>, direction?: "asc" | "desc"): SelectQuery<R, T, O, B>;
-  limit(count: number, options?: { readonly offset?: number }): DatabaseOperation<O[]>;
-  unique(): DatabaseOperation<O | null>;
-  paginate(options: PageOptions): DatabaseOperation<Page<O>> & Requires<"postgres">;
-  aggregate<A extends AggregateSelection>(select: (aggregates: Aggregates<R, T, B>) => A): DatabaseOperation<AggregateResult<A>>;
+export interface SelectQuery<R, T extends string = string, O = R, B = R, I = unknown, C extends string = never>
+  extends DatabaseOperation<O[]>, Requires<C>,
+    Where<R, SelectQuery<R, T, O, B, I, C>, T, B, SelectQuery<R, T, O, B, I, "pattern">> {
+  orderBy(field: Field<R, T, B>, direction?: "asc" | "desc"): SelectQuery<R, T, O, B, I, C>;
+  limit(count: number, options?: { readonly offset?: number }): DatabaseOperation<O[]> & Requires<C>;
+  unique(): DatabaseOperation<O | null> & Requires<C>;
+  paginate(options: PageOptions): DatabaseOperation<Page<O>> & Requires<"pagination">;
+  aggregate<A extends AggregateSelection>(select: (aggregates: Aggregates<R, T, B, I>) => A): DatabaseOperation<AggregateResult<A>> & Requires<C | AggregateRequirement<A>>;
   groupBy<const G extends readonly [GroupKey<B> & keyof R, ...(GroupKey<B> & keyof R)[]]>(...fields: G): GroupedQuery<R, G[number], T, B>;
 }
 export interface WriteQuery<R, T extends string = string, O = R, B = R, Interactive extends boolean = true, Checked extends boolean = false>
@@ -84,17 +85,19 @@ export interface InsertQuery<R, Bulk extends boolean = false, O = R, Targets ext
   onConflict<S extends boolean>(policy: Interactive extends true ? (selector: ConflictSelector<R, P, Targets, B, Stored>) => ConflictPolicy<S> : never): InsertQuery<R, Bulk, O, Targets, P, S, B, Stored, Interactive, true>;
   readonly expectRows: (expectation: Interactive extends true ? RowExpectation : never) => InsertQuery<R, Bulk, O, Targets, P, Skip, B, Stored, Interactive, true>;
 }
-export type BatchItems = readonly [StatementOperation, ...StatementOperation[]];
+/** Fixed tuples keep their positions. Dynamic arrays keep their element type.
+ * Empty callback batches resolve locally without contacting storage. */
+export type BatchItems = readonly StatementOperation[];
 export type BatchResult<T extends BatchItems> = { [I in keyof T]: Awaited<T[I]> };
 export type BatchStatements<S extends SchemaDefinition> = Omit<StatementDatabase<S>, "batch">;
 
 export interface ReadDatabase<S extends SchemaDefinition> {
   batch<const T extends BatchItems>(build: (db: Pick<ReadDatabase<S>, "select">) => T): DatabaseOperation<BatchResult<T>>;
-  select<B extends BoundTableShape<S> & TableShape>(table: B): SelectQuery<Row<S, Extract<BoundName<B>, keyof S["tables"]>>, Extract<BoundName<B>, string>, BoundRow<S, B>, StorageRow<S, Extract<BoundName<B>, keyof S["tables"]>>>;
-  select<T extends Tables<S>>(table: TableInput<S, T>): SelectQuery<Row<S, T>, T, Row<S, T>, StorageRow<S, T>>;
+  select<B extends BoundTableShape<S> & TableShape>(table: B): SelectQuery<Row<S, Extract<BoundName<B>, keyof S["tables"]>>, Extract<BoundName<B>, string>, BoundRow<S, B>, StorageRow<S, Extract<BoundName<B>, keyof S["tables"]>>, StorageIdentity<S, Extract<BoundName<B>, keyof S["tables"]>>>;
+  select<T extends Tables<S>>(table: TableInput<S, T>): SelectQuery<Row<S, T>, T, Row<S, T>, StorageRow<S, T>, StorageIdentity<S, T>>;
   select<T extends Tables<S>, const P extends Projection<Row<S, NoInfer<T>>>>(
     table: TableInput<S, T>, projection: P & ValidProjection<Row<S, NoInfer<T>>, P>,
-  ): SelectQuery<Row<S, T>, T, Projected<Row<S, T>, P>, StorageRow<S, T>>;
+  ): SelectQuery<Row<S, T>, T, Projected<Row<S, T>, P>, StorageRow<S, T>, StorageIdentity<S, T>>;
 }
 /** Single-statement subset shared by transactions and request-scoped SQL adapters. */
 export type StatementDatabase<S extends SchemaDefinition> = WriteDatabase<S, false>;
@@ -259,7 +262,7 @@ export function createDatabase<S extends SchemaDefinition>(
   // A single SQL statement cannot roll back after a JavaScript result check.
   // Reject unsupported chains even for callers without TypeScript.
   const expectation = writable === "statement"
-    ? () => { throw new TypeError("expectRows requires an interactive transaction"); }
+    ? () => { throw new TypeError("expectRows is unavailable in statement mode. Use a conditional write with affectedRows() or an interactive transaction."); }
     : rowExpectation;
   return Object.freeze({
     ...read,
@@ -273,7 +276,7 @@ export function createDatabase<S extends SchemaDefinition>(
       const values = inputs.map(value => encode(name, prepareInsert(schema, name, value, false)));
       const compiler = writeCompiler(table(name));
       return insertion(input => projection(name, input), policy => {
-        if (writable === "statement") throw new TypeError("Use a prepared upsert for conflict handling");
+        if (writable === "statement") throw new TypeError("Conflict callbacks are unavailable in statement mode. Use transaction mode or a prepared upsert.");
         return compiler.conflict(policy);
       }, expectation, (selected, conflict, check) => ({
         operation: { method: "insert", table: name, values: bulk ? values : values[0]!, ...(selected ? { projection: selected } : {}), ...(conflict ? { conflict } : {}) },

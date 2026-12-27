@@ -1,4 +1,4 @@
-import { installGuard } from "./schema-guard.ts";
+import { fingerprint, installGuard, recordFingerprint } from "./schema-guard.ts";
 import { replicaSources, schemaDescriptor, type SchemaDefinition } from "@hulla/db/internal/engine";
 import { SQLiteLayout, type SQLiteStatement, type SQLiteValue } from "@hulla/db-sqlite/internal/statements";
 
@@ -90,10 +90,14 @@ function additions(previous: SchemaDefinition, schema: SchemaDefinition, layout:
 }
 
 /** Generate the SQL for one Wrangler migration file, without opening a connection. */
-export function migration(schema: SchemaDefinition, previous?: SchemaDefinition): string {
+export async function migration(schema: SchemaDefinition, previous?: SchemaDefinition): Promise<string> {
   authoritative(schema);
   const layout = new SQLiteLayout(schema);
-  const statements = previous ? additions(previous, schema, layout) : initialStatements(layout).map(({ sql, parameters }) =>
-    parameters ? sql.replace("?", () => literal(parameters[0]!)) : sql);
+  const statements = previous ? additions(previous, schema, layout) : [];
+  const metadata = recordFingerprint(await fingerprint(schema, layout.contract), layout.contract);
+  for (const { sql, parameters } of [...(previous ? [] : initialStatements(layout)), ...metadata]) {
+    let index = 0;
+    statements.push(parameters ? sql.replace(/\?/g, () => literal(parameters[index++]!)) : sql);
+  }
   return statements.map(sql => sql + ";\n").join("");
 }
